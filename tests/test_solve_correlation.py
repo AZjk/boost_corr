@@ -236,6 +236,23 @@ class TestSolveCorrelation(unittest.TestCase):
             self.check_twotime(both[n], [1, 2, 3],
                                frames=self.frames[n * half : (n + 1) * half])
 
+    def test_partial_g2_of_a_reused_correlator(self):
+        # the correlator of a segment is reset and used for the next one;
+        # nothing of the first segment may be left in the partial g2
+        kwargs = dict(crop_ratio_threshold=1.0, num_partial_g2=4)
+        half = FRAME_NUM // 2
+        segments = self.solve("Multitau", num_segments=2, **kwargs)
+        self.assertEqual(len(segments), 2)
+        for n, res in enumerate(segments):
+            (ref,) = self.solve("Multitau", begin_frame=n * half,
+                                end_frame=(n + 1) * half, **kwargs)
+            self.assertEqual(set(res), set(ref))
+            partial = res["xpcs/multitau/normalized_g2_partial"]
+            self.assertEqual(partial.shape[0], 4)
+            for key in res:
+                np.testing.assert_allclose(res[key], ref[key], rtol=1e-6,
+                                           err_msg=f"segment {n}: {key}")
+
     def test_bad_dq_selection_fails_before_the_data_is_read(self):
         from boost_corr.xpcs_aps_8idi.exceptions import QMapError
         for analysis_type in ("Twotime", "Both"):

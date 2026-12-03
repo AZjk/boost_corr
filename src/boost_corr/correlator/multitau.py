@@ -172,6 +172,12 @@ class MultitauCorrelator(FrameCorrelator):
         self.ad = [False] * self.levels_num
         self.current_frame = 0
 
+        # the partial g2 of the previous dataset
+        self.g2_partial = []
+        if self.num_partial_g2 > 0:
+            self.act_length[:] = 0
+            self.act_g2.zero_()
+
     def auto_set_queue(self, min_queue_size, overhead=0.25):
         # the size of each frame in all levels;
         sz = np.zeros(self.levels_num)
