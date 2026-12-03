@@ -4,9 +4,14 @@
 
 
 import unittest
+from unittest.mock import patch
 from boost_corr.correlator import TwotimeCorrelator
+from boost_corr.correlator import twotime as twotime_module
 import torch
 import numpy as np
+
+
+DEVICES = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])
 
 
 def make_qinfo():
@@ -147,6 +152,169 @@ class TestBoost_corr(unittest.TestCase):
         tt.post_process(smooth_method='sqmap')
         saxs, _ = tt.get_results()
         self.assertIsNone(saxs)
+
+
+def reference_c2(frames, qinfo, n, smooth):
+    """c2 of dq bin n in float64, with the per-bin loops"""
+    x = np.array(frames, dtype=np.float64)
+    if smooth is not None:
+        for slc in qinfo['sq_slc' if smooth == 'sqmap' else 'dq_slc']:
+            avg = x[:, slc].mean(axis=1, keepdims=True)
+            avg[avg <= 0] = 1
+            x[:, slc] /= avg
+    x = x[:, qinfo['dq_slc'][n]]
+    total = x.sum(axis=1)
+    total[total <= 0] = 1
+    return x @ x.T * x.shape[1] / np.outer(total, total)
+
+
+class TestFrameCache(unittest.TestCase):
+    """the frames are kept as they come in, and a bin is turned into
+    float32 and smoothed when its c2 is computed"""
+
+    FRAME_NUM = 48
+
+    def setUp(self):
+        rng = np.random.default_rng(1)
+        # a few photons, with empty frames in a sq bin and a bright pixel
+        self.counts = rng.poisson(0.4, (self.FRAME_NUM, 20))
+        self.counts[5, 0:1] = 0
+        self.counts[7, :] = 0
+        self.counts[9, 3] = 200
+
+    def run_twotime(self, frames, smooth='sqmap', batch=8, qinfo=None, **kwargs):
+        qinfo = make_qinfo() if qinfo is None else qinfo
+        kwargs.setdefault('det_size', (4, 5))
+        tt = TwotimeCorrelator(qinfo=qinfo, frame_num=frames.shape[0], **kwargs)
+        for n in range(0, frames.shape[0], batch):
+            tt.process(frames[n:n + batch])
+        if smooth is not None:
+            tt.post_process(smooth_method=smooth)
+        _, gen = tt.get_results()
+        return tt, list(gen)
+
+    def check(self, res, frames, smooth, qinfo=None, atol=2e-5):
+        qinfo = make_qinfo() if qinfo is None else qinfo
+        for n, item in enumerate(res[:-1]):
+            (c2,) = item.values()
+            ref = reference_c2(frames, qinfo, n, smooth)
+            np.testing.assert_allclose(c2, np.triu(ref), atol=atol)
+
+    def test_cache_dtype(self):
+        # up to two bytes as they are, wider ones in bfloat16
+        for frame_dtype, dtype in (
+            (torch.uint8, torch.uint8),
+            (torch.int16, torch.int16),
+            (torch.bfloat16, torch.bfloat16),
+            (torch.int32, torch.bfloat16),
+            (torch.float32, torch.bfloat16),
+        ):
+            with self.subTest(frame_dtype=frame_dtype):
+                frames = torch.tensor(self.counts).to(frame_dtype)
+                tt, res = self.run_twotime(frames)
+                self.assertEqual(tt.cache.dtype, dtype)
+                # the counts are in the cache, also after c2 was computed
+                np.testing.assert_array_equal(tt.cache.double().numpy(),
+                                              self.counts)
+                self.check(res, self.counts, 'sqmap')
+
+    def test_given_dtype(self):
+        frames = torch.tensor(self.counts, dtype=torch.int32)
+        for dtype in (torch.int32, torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                tt = TwotimeCorrelator(qinfo=make_qinfo(), det_size=(4, 5),
+                                       frame_num=self.FRAME_NUM, dtype=dtype)
+                # allocated before the first frames
+                self.assertEqual(tt.cache.dtype, dtype)
+                tt, res = self.run_twotime(frames, dtype=dtype)
+                self.assertEqual(tt.cache.dtype, dtype)
+                # smoothing a float32 cache must not write to it
+                np.testing.assert_array_equal(tt.cache.double().numpy(),
+                                              self.counts)
+                self.check(res, self.counts, 'sqmap')
+
+    def test_smooth_methods(self):
+        frames = torch.tensor(self.counts, dtype=torch.uint8)
+        for smooth in ('sqmap', 'dqmap', None):
+            for device in DEVICES:
+                with self.subTest(smooth=smooth, device=device):
+                    _, res = self.run_twotime(frames.to(device), smooth,
+                                              device=device)
+                    self.check(res, self.counts, smooth)
+        with self.assertRaisesRegex(ValueError, 'smooth method'):
+            self.run_twotime(frames, 'median')
+
+    def test_chunks_of_a_bin(self):
+        # a bin that does not fit in the scratch is taken a few pixels at a
+        # time; the average of a frame is of the whole bin all the same
+        frames = torch.tensor(self.counts, dtype=torch.uint8)
+        for smooth in ('sqmap', 'dqmap', None):
+            _, ref = self.run_twotime(frames, smooth)
+            for columns in (1, 2, 3):
+                with self.subTest(smooth=smooth, columns=columns):
+                    chunk_bytes = 4 * self.FRAME_NUM * columns
+                    with patch.object(twotime_module, 'CHUNK_BYTES', chunk_bytes):
+                        _, res = self.run_twotime(frames, smooth)
+                    self.check(res, self.counts, smooth)
+                    for a, b in zip(ref, res):
+                        for key in a:
+                            np.testing.assert_allclose(a[key], b[key], atol=1e-5)
+
+    def test_averaged_frames(self):
+        # frames that are not integers lose some bits in bfloat16, and none
+        # in a float32 cache
+        frames = self.counts.reshape(-1, 3, 20).mean(axis=1)
+        _, res = self.run_twotime(torch.tensor(frames, dtype=torch.float32))
+        self.check(res, frames, 'sqmap', atol=0.05)
+        _, res = self.run_twotime(torch.tensor(frames, dtype=torch.float32),
+                                  dtype=torch.float32)
+        self.check(res, frames, 'sqmap')
+
+    def test_pixels_without_sq_bin(self):
+        # the pixels of a dq bin that are in no sq bin are not smoothed
+        qinfo = make_qinfo()
+        qinfo['sq_idx'] = np.array([1, 2, 3])
+        qinfo['sq_slc'] = [slice(0, 2), slice(3, 5), slice(12, 15)]
+        frames = torch.tensor(self.counts, dtype=torch.uint8)
+        tt, res = self.run_twotime(frames, qinfo=qinfo)
+        self.assertEqual(tt.sq_in_dq, [[slice(0, 2), slice(3, 5)], [],
+                                       [slice(12, 15)], []])
+        self.check(res, self.counts, 'sqmap', qinfo=qinfo)
+
+    def test_sq_bin_in_two_dq_bins(self):
+        qinfo = make_qinfo()
+        qinfo['sq_slc'][4] = slice(4, 6)  # dq 1 ends at 5
+        with self.assertRaisesRegex(AssertionError, 'inside of one dq bin'):
+            TwotimeCorrelator(qinfo=qinfo, det_size=(4, 5), frame_num=16)
+
+    def test_next_dataset_with_another_dtype(self):
+        # a correlator that is reset for the next file follows its frames
+        tt = TwotimeCorrelator(qinfo=make_qinfo(), det_size=(4, 5),
+                               frame_num=self.FRAME_NUM)
+        self.assertIsNone(tt.cache)
+        for frame_dtype, dtype in ((torch.uint8, torch.uint8),
+                                   (torch.uint8, torch.uint8),
+                                   (torch.int32, torch.bfloat16)):
+            before = tt.cache
+            tt.reset()
+            tt.process(torch.tensor(self.counts).to(frame_dtype))
+            tt.post_process(smooth_method='sqmap')
+            self.assertEqual(tt.cache.dtype, dtype)
+            if before is not None and before.dtype == dtype:
+                self.assertIs(tt.cache, before)
+            _, gen = tt.get_results()
+            self.check(list(gen), self.counts, 'sqmap')
+
+    def test_cache_is_logged(self):
+        tt = TwotimeCorrelator(qinfo=make_qinfo(), det_size=(4, 5),
+                               frame_num=self.FRAME_NUM)
+        with self.assertLogs('boost_corr.correlator.twotime', 'INFO') as cm:
+            tt.describe()
+            tt.process(torch.tensor(self.counts, dtype=torch.uint8))
+            tt.describe()
+        self.assertEqual(len(cm.output), 4)
+        for line in (cm.output[1], cm.output[3]):
+            self.assertIn('frame cache: 48 frames x 20 pixels, uint8', line)
 
 
 if __name__ == '__main__':

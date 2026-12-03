@@ -149,9 +149,9 @@ class TestSolveCorrelation(unittest.TestCase):
             ref = reference_c2(frames, self.dqmap, self.sqmap, self.mask, dq)
             # the blinking is in: this is not a flat map
             self.assertGreater(ref.max() - ref.min(), 1.0)
-            # the frames are kept in bfloat16, which has 8 bits
-            np.testing.assert_allclose(res[key], np.triu(ref), atol=0.03)
-            np.testing.assert_allclose(g2[:, n], diagonal_average(ref), atol=0.03)
+            # float32 all the way; a bfloat16 product was off by up to 0.03
+            np.testing.assert_allclose(res[key], np.triu(ref), atol=1e-4)
+            np.testing.assert_allclose(g2[:, n], diagonal_average(ref), atol=1e-4)
 
     def check_scattering(self, res, cropped):
         frames = self.frames.reshape(FRAME_NUM, -1).astype(np.float64)
@@ -266,12 +266,35 @@ class TestSolveCorrelation(unittest.TestCase):
                 self.assertFalse(create_dataset.called)
                 self.assertIn("no valid pixel", str(ctx.exception.__cause__))
 
+    def test_cache_size_is_what_the_cache_takes(self):
+        # the size multitau makes room for in -t Both is told from the
+        # dataset, before the first frames set the dtype of the cache
+        from boost_corr.xpcs_aps_8idi.dataset import create_dataset
+        qpm = XpcsQPartitionMap(self.qmap, crop_ratio_threshold=1.0)
+        for kwargs in (dict(avg_frame=1), dict(avg_frame=2)):
+            with self.subTest(**kwargs):
+                dset, use_loader = create_dataset(
+                    self.raw, device="cpu", mask_crop=qpm.mask_crop,
+                    begin_frame=0, end_frame=-1, stride_frame=1, **kwargs)
+                self.addCleanup(getattr(dset, "close", lambda: None))
+                correlator = TwotimeCorrelator.from_config(qpm, dset, "cpu")
+                self.assertIsNone(correlator.cache)
+                correlator.process_dataset(dset, verbose=False,
+                                           use_loader=use_loader, num_workers=2)
+                cache = correlator.cache
+                self.assertEqual(cache.shape[0], dset.frame_num)
+                self.assertAlmostEqual(
+                    TwotimeCorrelator.cache_size_gb(qpm, dset),
+                    cache.numel() * cache.element_size() / 1024**3)
+
     def test_both_shares_the_memory_limit(self):
         # both correlators are on the device at once: the frame cache of
         # twotime comes out of the memory that multitau may use
         class Dset:
             frame_num = 4096
             det_size = DET_SIZE
+            dtype = np.int32
+            avg_frame = 1
 
         qpm = XpcsQPartitionMap(self.qmap, crop_ratio_threshold=1.0)
         cache_gb = TwotimeCorrelator.cache_size_gb(qpm, Dset, [1, 3])
