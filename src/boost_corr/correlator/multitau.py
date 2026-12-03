@@ -33,6 +33,16 @@ def compute_dtype(max_count, levels):
     return dtype_ret
 
 
+def frame_sum(x):
+    """
+    The sum of x over its frames, in float32 (float64 for a float64 buffer).
+    The sum of a bfloat16 buffer in its own dtype would be rounded to 8 bits,
+    however exact the counts in it are.
+    """
+    dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    return torch.sum(x, dim=0, dtype=dtype)
+
+
 def compute_queue(levels_num, queue_size, queue_level):
     x = np.arange(levels_num, dtype=np.int64)
     y = queue_size // (2 ** (x // queue_level))
@@ -268,7 +278,7 @@ class MultitauCorrelator(FrameCorrelator):
                 # accumulate the overflow photons; most likely to be zero due
                 # to the tau/fold list setting; last level; must return
                 if level == self.levels[-1] and x is not None:
-                    self.ct_overflow += torch.sum(x, dim=0)
+                    self.ct_overflow += frame_sum(x)
                     return
 
                 # if there are no left events and it's not the final batch
@@ -289,7 +299,7 @@ class MultitauCorrelator(FrameCorrelator):
         for tau, tid, _ in self.tau_in_level[level]:
             sl1 = slice(beg - tau, end - tau)
             sl2 = slice(beg, end)
-            xy = torch.sum(self.ct[level][sl1] * self.ct[level][sl2], dim=0)
+            xy = frame_sum(self.ct[level][sl1] * self.ct[level][sl2])
             self.g2[tid, 0] += xy
 
             if self.num_partial_g2 > 0:
@@ -298,21 +308,21 @@ class MultitauCorrelator(FrameCorrelator):
                 else:
                     self.act_length[tid] += end - beg
                 self.act_g2[tid, 0] += xy
-                self.act_g2[tid, 1] += torch.sum(self.ct[level][sl1], dim=0)
+                self.act_g2[tid, 1] += frame_sum(self.ct[level][sl1])
 
         # deal with IP; it may happen when the channel advances or it's the
         # last batch and needs flush;
         if not self.ad[level]:
             for tau, tid, _ in self.tau_in_level[level]:
                 sl = slice(beg, beg + tau)
-                self.g2[tid, 1] -= torch.sum(self.ct[level][sl], dim=0)
+                self.g2[tid, 1] -= frame_sum(self.ct[level][sl])
             self.ad[level] = True
 
         # deal with IF; it only happends for the final batch
         if last_flag:
             for tau, tid, _ in self.tau_in_level[level]:
                 sl = slice(end - tau, end)
-                self.g2[tid, 2] -= torch.sum(self.ct[level][sl], dim=0)
+                self.g2[tid, 2] -= frame_sum(self.ct[level][sl])
 
         # the number of elements should be an even number for all; but the
         # last call can be an odd number; advance the event; the left element
@@ -321,7 +331,11 @@ class MultitauCorrelator(FrameCorrelator):
         self.pt[level] -= avg_len
         avg_sl = slice(beg, beg + avg_len)
 
-        x = torch.sum(self.ct[level][avg_sl].view(avg_len // 2, 2, self.pixel_num), dim=1)
+        # the sum of two frames in the dtype of the level that takes it: the
+        # first float32 level would get sums rounded to bfloat16 otherwise
+        up = self.ct[min(level + 1, self.levels_num - 1)].dtype
+        pair = self.ct[level][avg_sl].view(avg_len // 2, 2, self.pixel_num)
+        x = torch.sum(pair, dim=1, dtype=up)
 
         # copy the ending to buffer
         tmp = self.ct[level][avg_len:end].clone().detach()
@@ -376,7 +390,7 @@ class MultitauCorrelator(FrameCorrelator):
         tot = self.ct_overflow
         for level in np.flip(self.levels):
             sl = slice(self.tau_rev, self.pt[level])
-            tot = tot + torch.sum(self.ct[level][sl], dim=0)
+            tot = tot + frame_sum(self.ct[level][sl])
             # normalization
             # G2 = (x / scl) * (y / scl) / eff_len  -> eff_len * scl ^ 2
             # IP = (x / scl)             / eff_len  -> eff_len * scl
