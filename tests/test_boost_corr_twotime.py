@@ -47,8 +47,10 @@ class TestBoost_corr(unittest.TestCase):
         saxs2d_real = torch.ones_like(saxs2d)
         self.assertEqual(torch.allclose(saxs2d, saxs2d_real), True)
 
+        # 16 segments of 64 frames, which add up to saxs_2d
         saxs2d_par = saxs['saxs_2d_par']
-        saxs2d_par_real = torch.ones_like(saxs2d_par)
+        self.assertEqual(tuple(saxs2d_par.shape), (16, 20))
+        saxs2d_par_real = torch.full_like(saxs2d_par, 1 / 16)
         self.assertEqual(torch.allclose(saxs2d_par, saxs2d_par_real), True)
 
         intt = saxs['intensity_vs_time'][1]
@@ -95,6 +97,56 @@ class TestBoost_corr(unittest.TestCase):
         from boost_corr.correlator import EventCorrelator, MultitauCorrelator
         for cls in (MultitauCorrelator, TwotimeCorrelator, EventCorrelator):
             self.assertTrue(callable(getattr(cls, 'describe', None)), cls)
+
+    def test_005_frames_in_detector_order(self):
+        # frame_idx sorts each batch into the layout of the q bins; the
+        # result is the same as for frames that come in sorted
+        frame_num, pixel_num = 64, 20
+        rng = np.random.default_rng(0)
+        frames = rng.poisson(3.0, (frame_num, pixel_num)).astype(np.float32)
+        frames = torch.tensor(frames)
+        # pixel n of the q-bin layout is at frame_idx[n] of a frame; the
+        # last five pixels of a frame are in no q bin
+        frame_idx = torch.tensor(rng.permutation(pixel_num + 5)[:pixel_num])
+        det_frames = torch.zeros(frame_num, pixel_num + 5)
+        det_frames[:, frame_idx] = frames
+
+        def run(x, batch, **kwargs):
+            tt = TwotimeCorrelator(qinfo=make_qinfo(), frame_num=frame_num,
+                                   device='cpu', **kwargs)
+            for n in range(0, frame_num, batch):
+                tt.process(x[n:n + batch])
+            tt.post_process(smooth_method='sqmap')
+            saxs, gen = tt.get_results()
+            return tt, saxs, list(gen)
+
+        _, _, ref = run(frames, 8, det_size=(4, 5))
+        tt, saxs, res = run(det_frames, 7, det_size=(5, 5), frame_idx=frame_idx)
+        self.assertEqual(tuple(tt.cache.shape), (frame_num, pixel_num))
+        for a, b in zip(ref, res):
+            self.assertEqual(a.keys(), b.keys())
+            for key in a:
+                np.testing.assert_array_equal(a[key], b[key])
+        # the scattering is of the frames as they came in
+        self.assertEqual(saxs['saxs_2d'].shape[0], pixel_num + 5)
+        np.testing.assert_allclose(saxs['saxs_2d'].numpy(),
+                                   det_frames.mean(dim=0).numpy(), rtol=1e-6)
+
+    def test_006_frames_must_match_the_q_bins(self):
+        with self.assertRaises(AssertionError):
+            TwotimeCorrelator(qinfo=make_qinfo(), det_size=(5, 5), frame_num=16)
+        with self.assertRaises(AssertionError):
+            TwotimeCorrelator(qinfo=make_qinfo(), det_size=(5, 5), frame_num=16,
+                              frame_idx=torch.arange(19))
+
+    def test_007_no_scattering(self):
+        tt = TwotimeCorrelator(qinfo=make_qinfo(), det_size=(4, 5),
+                               frame_num=16, scattering=False)
+        for _ in range(16):
+            tt.process(torch.ones(1, 20))
+        tt.post_process(smooth_method='sqmap')
+        saxs, _ = tt.get_results()
+        self.assertIsNone(saxs)
 
 
 if __name__ == '__main__':

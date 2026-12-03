@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""XpcsQPartitionMap: the vectorized G2 -> g2 reduction and the sorted pixel
-layout must reproduce the straightforward per-bin loops they replaced."""
+"""XpcsQPartitionMap: the vectorized G2 -> g2 reduction and the sort plan of
+twotime must reproduce the straightforward per-bin loops they replaced."""
 import os
 import shutil
 import tempfile
@@ -125,30 +125,26 @@ class QMapTestCase(unittest.TestCase):
 
 
 class TestComputeG2(QMapTestCase):
-    def check(self, dqmap, sqmap, mask, G2=None, sortable=True):
+    def check(self, dqmap, sqmap, mask, G2=None):
         fname = self.write_qmap(dqmap, sqmap, mask)
         if G2 is None:
             G2 = self.random_G2()
         ref_g2, ref_err = reference_g2(G2, dqmap, sqmap, mask)
         for device in DEVICES:
-            for flag_sort in (False, True):
-                # the sorted layout takes dq > 0, not the mask
-                if flag_sort and not (sortable and np.all((dqmap > 0) == (mask > 0))):
-                    continue
-                with self.subTest(device=device, flag_sort=flag_sort):
-                    qpm = XpcsQPartitionMap(fname, device=device, flag_sort=flag_sort)
-                    full = torch.tensor(G2, device=device)
-                    crop = full[..., qpm.info["mask_idx_1d"]]
-                    # twice: the second call reuses what the first precomputed
-                    for flag_crop, x in [(False, full), (True, crop)] * 2:
-                        g2, g2_err = qpm.compute_g2(x, flag_crop)
-                        self.assertEqual(g2.dtype, torch.float32)
-                        np.testing.assert_allclose(
-                            g2.cpu().numpy(), ref_g2, rtol=2e-5, atol=1e-7
-                        )
-                        np.testing.assert_allclose(
-                            g2_err.cpu().numpy(), ref_err, rtol=2e-4, atol=1e-7
-                        )
+            with self.subTest(device=device):
+                qpm = XpcsQPartitionMap(fname, device=device)
+                full = torch.tensor(G2, device=device)
+                crop = full[..., qpm.info["mask_idx_1d"]]
+                # twice: the second call reuses what the first precomputed
+                for flag_crop, x in [(False, full), (True, crop)] * 2:
+                    g2, g2_err = qpm.compute_g2(x, flag_crop)
+                    self.assertEqual(g2.dtype, torch.float32)
+                    np.testing.assert_allclose(
+                        g2.cpu().numpy(), ref_g2, rtol=2e-5, atol=1e-7
+                    )
+                    np.testing.assert_allclose(
+                        g2_err.cpu().numpy(), ref_err, rtol=2e-4, atol=1e-7
+                    )
         return ref_g2, ref_err
 
     def test_consistent_qmap(self):
@@ -179,7 +175,7 @@ class TestComputeG2(QMapTestCase):
     def test_sq_bin_in_two_dq_bins(self):
         dqmap, sqmap, mask = make_maps()
         sqmap[sqmap == 6] = 2  # sq 2 now overlaps with dq 1 and dq 2
-        self.check(dqmap, sqmap, mask, sortable=False)
+        self.check(dqmap, sqmap, mask)
 
     def test_zero_intensity(self):
         dqmap, sqmap, mask = make_maps()
@@ -278,6 +274,11 @@ class TestSelectSort(QMapTestCase):
         info = self.check(*make_maps(), dq_selection=[1, 3, 99])
         self.assertEqual(info["dq_idx"], [1, 3])
 
+    def test_selection_without_pixels(self):
+        qpm = XpcsQPartitionMap(self.write_qmap(*make_maps()))
+        with self.assertRaisesRegex(ValueError, "no valid pixel"):
+            qpm.select_sort([99])
+
     def test_missing_dq_bin(self):
         dqmap, sqmap, mask = make_maps()
         sqmap[dqmap == 3] = 0
@@ -296,14 +297,95 @@ class TestSelectSort(QMapTestCase):
         with self.assertRaises(AssertionError):
             qpm.select_sort()
 
-    def test_sorted_qpm_feeds_twotime_layout(self):
+    def test_no_pixel_outside_of_the_dq_bins(self):
+        # dq = 0 is not a bin, also when no valid pixel has it
         dqmap, sqmap, mask = make_maps()
-        qpm = XpcsQPartitionMap(self.write_qmap(dqmap, sqmap, mask), flag_sort=True)
-        idx = qpm.info_np["mask_idx_1d"]
-        for dq, slc in zip(qpm.qinfo["dq_idx"], qpm.qinfo["dq_slc"]):
+        self.assertTrue(np.all(dqmap[mask > 0] > 0))
+        info = self.check(dqmap, sqmap, mask)
+        self.assertEqual(list(info["dq_idx"]), [1, 2, 3, 4, 5])
+
+    def test_masked_pixels_are_left_out(self):
+        # a pixel that is not in the mask is in no bin, whatever the maps say
+        dqmap, sqmap, mask = make_maps()
+        mask[:, :20] = 0
+        qpm = XpcsQPartitionMap(self.write_qmap(dqmap, sqmap, mask))
+        idx, info = qpm.select_sort()
+        self.assertTrue(np.all(mask.ravel()[idx] == 1))
+        self.assertEqual(len(idx), int(np.sum((mask > 0) & (dqmap > 0))))
+        self.assertEqual(info["dq_slc"][-1].stop, len(idx))
+        for dq, slc in zip(info["dq_idx"], info["dq_slc"]):
             self.assertTrue(np.all(dqmap.ravel()[idx[slc]] == dq))
-        for sq, slc in zip(qpm.qinfo["sq_idx"], qpm.qinfo["sq_slc"]):
-            self.assertTrue(np.all(sqmap.ravel()[idx[slc]] == sq))
+
+
+class TestSortPlan(QMapTestCase):
+    """frame_idx takes the frames the datasets hand out to the layout of
+    twotime, where every q bin is a slice"""
+
+    def check(self, dqmap, sqmap, mask, crop_ratio_threshold, dq_selection=None):
+        fname = self.write_qmap(dqmap, sqmap, mask)
+        for device in DEVICES:
+            with self.subTest(device=device, crop=crop_ratio_threshold):
+                qpm = XpcsQPartitionMap(
+                    fname, device=device, crop_ratio_threshold=crop_ratio_threshold
+                )
+                plan = qpm.get_sort_plan(dq_selection)
+                # the frames of a dataset: cropped to the valid pixels or not
+                dq_frame, sq_frame = dqmap.ravel(), sqmap.ravel()
+                if qpm.mask_crop is not None:
+                    crop = qpm.mask_crop.cpu().numpy()
+                    np.testing.assert_array_equal(crop, np.flatnonzero(mask))
+                    dq_frame, sq_frame = dq_frame[crop], sq_frame[crop]
+                idx = plan["frame_idx"].cpu().numpy()
+                self.assertEqual(plan["frame_idx"].device, torch.device(device))
+                self.assertEqual(len(np.unique(idx)), len(idx))
+                self.assertEqual(plan["dq_slc"][-1].stop, len(idx))
+                for dq, slc in zip(plan["dq_idx"], plan["dq_slc"]):
+                    self.assertTrue(np.all(dq_frame[idx[slc]] == dq))
+                    valid = (dqmap == dq) & (mask > 0)
+                    self.assertEqual(slc.stop - slc.start, np.sum(valid))
+                for sq, slc in zip(plan["sq_idx"], plan["sq_slc"]):
+                    self.assertTrue(np.all(sq_frame[idx[slc]] == sq))
+                # computed once for a selection
+                self.assertIs(qpm.get_sort_plan(dq_selection), plan)
+        return qpm, plan
+
+    def masked_maps(self):
+        dqmap, sqmap, mask = make_maps()
+        mask[:, :20] = 0
+        return dqmap, sqmap, mask
+
+    def test_cropped_frames(self):
+        qpm, _ = self.check(*self.masked_maps(), crop_ratio_threshold=1.0)
+        self.assertIsNotNone(qpm.mask_crop)
+
+    def test_full_frames(self):
+        qpm, _ = self.check(*self.masked_maps(), crop_ratio_threshold=0.0)
+        self.assertIsNone(qpm.mask_crop)
+
+    def test_no_masked_pixel(self):
+        # nothing to crop, at any threshold
+        dqmap, sqmap, mask = make_maps()
+        dqmap[dqmap == 0] = 1
+        sqmap[sqmap == 0] = 1
+        mask[:] = 1
+        qpm, plan = self.check(dqmap, sqmap, mask, crop_ratio_threshold=1.0)
+        self.assertIsNone(qpm.mask_crop)
+        self.assertEqual(plan["frame_idx"].numel(), mask.size)
+
+    def test_selection(self):
+        for crop in (1.0, 0.0):
+            _, plan = self.check(
+                *self.masked_maps(), crop_ratio_threshold=crop, dq_selection=[4, 2]
+            )
+            self.assertEqual(plan["dq_idx"], [2, 4])
+
+    def test_valid_pixels_without_dq_bin(self):
+        dqmap, sqmap, mask = self.masked_maps()
+        sqmap[dqmap == 5] = 0
+        dqmap[dqmap == 5] = 0  # valid, but in no bin
+        for crop in (1.0, 0.0):
+            _, plan = self.check(dqmap, sqmap, mask, crop_ratio_threshold=crop)
+            self.assertEqual(plan["dq_idx"], [1, 2, 3, 4])
 
 
 class TestCheckFixQmap(QMapTestCase):
@@ -344,7 +426,8 @@ class TestCheckFixQmap(QMapTestCase):
     def test_flag_fix_on_load(self):
         dqmap, sqmap, mask, dq, idx = self.split_sq_bin(14, 0.2)
         fname = self.write_qmap(dqmap, sqmap, mask)
-        qpm = XpcsQPartitionMap(fname, flag_fix=True, flag_sort=True)
+        qpm = XpcsQPartitionMap(fname, flag_fix=True)
+        qpm.select_sort()
         self.assertTrue(np.all(qpm.dqmap.ravel()[idx] == dq))
 
     def test_sq_bin_in_three_dq_bins(self):

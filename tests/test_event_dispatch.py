@@ -42,7 +42,7 @@ class TestEventDispatch(unittest.TestCase):
             signal_spill="h", raw=["dummy.bin"], qmap="dummy.h5",
         )
         self.assertTrue(mock_run_jobs.called)
-        run_args = mock_run_jobs.call_args.kwargs
+        (run_args,) = mock_run_jobs.call_args.args[1]
         self.assertEqual(run_args["config_key"], "event_config")
 
         # invoke the captured factory to confirm it dispatches to
@@ -115,7 +115,8 @@ class TestEventRejectsFrameSegmentation(unittest.TestCase):
             avg_frame=1, stride_frame=1,
         )
         self.assertTrue(mock_run_jobs.called)
-        self.assertEqual(mock_run_jobs.call_args.kwargs["config_key"], "event_config")
+        (analysis,) = mock_run_jobs.call_args.args[1]
+        self.assertEqual(analysis["config_key"], "event_config")
 
     @patch.object(common, "run_jobs")
     @patch.object(common, "build_jobs", return_value=[("dummy.bin", {}, None)])
@@ -132,7 +133,8 @@ class TestEventRejectsFrameSegmentation(unittest.TestCase):
         common.solve_correlation(
             signal_spill="h", raw=["dummy.bin"], qmap="dummy.h5",
         )
-        analysis_kwargs = mock_run_jobs.call_args.kwargs["analysis_kwargs"]
+        (analysis,) = mock_run_jobs.call_args.args[1]
+        analysis_kwargs = analysis["analysis_kwargs"]
         self.assertNotIn("_non_default", analysis_kwargs)
         self.assertEqual(analysis_kwargs["analysis_type"], "Event")
 

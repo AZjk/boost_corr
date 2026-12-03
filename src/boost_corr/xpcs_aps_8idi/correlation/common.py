@@ -1,5 +1,6 @@
 """Correlation solver and helpers for APS 8-ID-I XPCS data."""
 
+import itertools
 import logging
 import time
 from datetime import datetime
@@ -12,6 +13,7 @@ import boost_corr.xpcs_aps_8idi.exceptions as exc
 from boost_corr import __version__ as boost_corr_version
 from boost_corr import log_timer
 
+from ...correlator.base import process_frames
 from ...correlator.event import EventCorrelator
 from ...correlator.multitau import MultitauCorrelator
 from ...correlator.twotime import TwotimeCorrelator
@@ -40,14 +42,12 @@ _BASE_DEBUG_KEYS = frozenset(
 )
 
 
-def create_qpm(qmap, device, crop_ratio_threshold, dq_selection=None, flag_sort=False):
+def create_qpm(qmap, device, crop_ratio_threshold):
     try:
         return XpcsQPartitionMap(
             qmap,
             device=device,
-            flag_sort=flag_sort,
             crop_ratio_threshold=crop_ratio_threshold,
-            dq_selection=dq_selection,
         )
     except Exception as e:
         raise exc.QMapError from e
@@ -97,18 +97,37 @@ def prepare_correlator(existing, dset):
     return existing
 
 
+def prepare_correlators(existing, dset):
+    """prepare_correlator for the correlators of a job: all are reused, or none."""
+    if existing is None:
+        return None
+    if any(prepare_correlator(correlator, dset) is None for correlator in existing):
+        return None
+    return existing
+
+
 def run_correlation(
-    correlator, dset, verbose, use_loader, num_loaders, post_kwargs=None
+    correlators, dset, verbose, use_loader, num_loaders, post_kwargs=None
 ):
-    """Run process_dataset + post_process with timing/error wrapping."""
+    """Run process_dataset + post_process with timing/error wrapping.
+
+    The frames are read once, whatever the number of correlators; post_kwargs
+    has the post_process kwargs of each.
+    """
     if post_kwargs is None:
-        post_kwargs = {}
+        post_kwargs = [{}] * len(correlators)
     t_start = time.perf_counter()
     try:
-        correlator.process_dataset(
-            dset, verbose=verbose, use_loader=use_loader, num_workers=num_loaders
-        )
-        correlator.post_process(**post_kwargs)
+        if len(correlators) == 1:
+            correlators[0].process_dataset(
+                dset, verbose=verbose, use_loader=use_loader, num_workers=num_loaders
+            )
+        else:
+            process_frames(
+                dset, correlators, correlators[0].device, verbose, use_loader, num_loaders
+            )
+        for correlator, kwargs in zip(correlators, post_kwargs):
+            correlator.post_process(**kwargs)
     except Exception as e:
         raise exc.ProcessingError from e
     t_diff = time.perf_counter() - t_start
@@ -148,33 +167,26 @@ def save_result(result_kwargs, payloads, label, post_save=None, t_start=None):
 
 def run_jobs(
     jobs,
+    analyses,
     *,
     qpm,
     device,
-    label,
-    config_key,
-    analysis_kwargs,
     result_kwargs_extras,
-    correlator_factory,
     save_results,
     meta_fname,
     num_loaders,
     verbose,
-    correlation_post_kwargs=None,
-    normalize_opts=None,
-    save_post_save=None,
-    debug_extra_keys=(),
 ):
     """Run the per-job correlation loop used by solve_correlation.
 
-    correlator_factory: callable(dset) -> correlator
-    save_post_save: callable(result_file, dset) -> None, or None
+    analyses: what to compute from each job, as _build_analysis returns it.
+    With several of them, the frames of a job are read once for all the
+    correlators, and the results go to the same file.
     """
-    if normalize_opts is None:
-        normalize_opts = {}
     single_job = len(jobs) == 1
     n_jobs = len(jobs)
-    correlator = None
+    label = "+".join(a["label"] for a in analyses)
+    correlators = None
     failed_jobs = []
 
     for job_idx, (raw_fname, dset_kwargs, _suffix) in enumerate(jobs, start=1):
@@ -189,45 +201,52 @@ def run_jobs(
                     f"qmap shape {tuple(qpm.det_size)} does not match the "
                     f"detector shape {tuple(dset.det_size)}"
                 )
-            correlator = prepare_correlator(correlator, dset)
-            if correlator is None:
+            correlators = prepare_correlators(correlators, dset)
+            if correlators is None:
                 empty_gpu_cache(device)
                 try:
-                    correlator = correlator_factory(dset)
+                    correlators = [a["correlator_factory"](dset) for a in analyses]
                 except Exception as e:
                     raise exc.CorrelatorError from e
 
             if verbose:
                 dset.describe()
-                correlator.describe()
+                for correlator in correlators:
+                    correlator.describe()
 
             run_correlation(
-                correlator,
+                correlators,
                 dset,
                 verbose,
                 use_loader,
                 num_loaders,
-                post_kwargs=correlation_post_kwargs,
+                post_kwargs=[a["correlation_post_kwargs"] for a in analyses],
             )
-            payloads = normalize_results(correlator, qpm, **normalize_opts)
+            # twotime computes its payloads while they are written
+            payloads = itertools.chain.from_iterable(
+                [
+                    normalize_results(correlator, qpm, **a["normalize_opts"])
+                    for correlator, a in zip(correlators, analyses)
+                ]
+            )
 
             result_kwargs = {
                 "raw_fname": raw_fname,
                 "meta_fname": meta_fname,
-                config_key: analysis_kwargs,
                 "suffix": _suffix,
+                **{a["config_key"]: a["analysis_kwargs"] for a in analyses},
                 **result_kwargs_extras,
             }
 
             if not save_results and single_job:
-                correlator = None  # release VRAM before finally flushes cache
+                correlators = None  # release VRAM before finally flushes cache
                 return result_kwargs, payloads
 
-            post_save = (
-                (lambda rf: save_post_save(rf, dset))
-                if save_post_save is not None
-                else None
-            )
+            def post_save(result_file):
+                for a in analyses:
+                    if a["save_post_save"] is not None:
+                        a["save_post_save"](result_file, dset)
+
             fname = save_result(
                 result_kwargs,
                 payloads,
@@ -238,8 +257,9 @@ def run_jobs(
             elapsed = time.perf_counter() - t_job_start
             log_job_status(job_idx, n_jobs, elapsed, f"saved: {fname}")
         except Exception as e:
+            extra_keys = set().union(*(a["debug_extra_keys"] for a in analyses))
             attach_debug_note(
-                e, analysis_kwargs, raw_fname, extra_keys=debug_extra_keys
+                e, analyses[0]["analysis_kwargs"], raw_fname, extra_keys=extra_keys
             )
             if single_job:
                 raise
@@ -247,7 +267,7 @@ def run_jobs(
             log_job_status(job_idx, n_jobs, elapsed, f"FAILED: {raw_fname}")
             logger.error(f"job failed for {raw_fname}: {e}", exc_info=True)
             failed_jobs.append(raw_fname)
-            correlator = None  # reset: state may be corrupted after a failed job
+            correlators = None  # reset: state may be corrupted after a failed job
         finally:
             dset = None
             empty_gpu_cache(device)
@@ -328,19 +348,11 @@ _CORRELATOR_CLASSES = {
 _VALID_TYPES = ("Multitau", "Twotime", "Both", "Event")
 
 
-def _build_run_args(
+def _build_analysis(
     analysis_type,
     *,
     qpm,
     device,
-    verbose,
-    num_loaders,
-    meta_fname,
-    save_results,
-    qmap,
-    output,
-    overwrite,
-    prefix,
     batch_size,
     normalize_frame,
     num_partial_g2,
@@ -348,10 +360,17 @@ def _build_run_args(
     save_G2,
     bin_time_s,
     smooth,
+    dq_selection,
     analysis_kwargs,
-    skip_scattering=False,
+    scattering=True,
+    reserved_memory=None,
 ):
-    """Build the correlator factory and run_jobs kwargs for a single analysis type."""
+    """Build the correlator factory and the run_jobs options of an analysis type.
+
+    scattering: False if another analysis of the same job has the scattering.
+    reserved_memory: callable(dset) -> GB that the other correlators of the
+    job take out of max_memory.
+    """
     label = analysis_type.lower()
     CorrelatorClass = _CORRELATOR_CLASSES[analysis_type]
     factory_kwargs = {
@@ -359,31 +378,39 @@ def _build_run_args(
         "normalize_frame": normalize_frame,
         "num_partial_g2": num_partial_g2,
         "max_memory": max_memory,
+        "dq_selection": dq_selection,
+        "scattering": scattering,
     }
 
     def _factory(dset):
-        return CorrelatorClass.from_config(qpm, dset, device, **factory_kwargs)
+        kwargs = dict(factory_kwargs)
+        if reserved_memory is not None:
+            kwargs["max_memory"] = max_memory - reserved_memory(dset)
+        return CorrelatorClass.from_config(qpm, dset, device, **kwargs)
 
-    run_opts: dict = {}
+    analysis = {
+        "label": label,
+        "config_key": f"{label}_config",
+        "analysis_kwargs": {**analysis_kwargs, "analysis_type": analysis_type},
+        "correlator_factory": _factory,
+        "correlation_post_kwargs": {},
+        "normalize_opts": {"skip_scattering": not scattering},
+        "save_post_save": None,
+        "debug_extra_keys": ("num_segments",),
+    }
+
     if analysis_type == "Multitau":
-        run_opts["normalize_opts"] = {
-            "save_G2": save_G2,
-            "skip_scattering": skip_scattering,
-        }
+        analysis["normalize_opts"]["save_G2"] = save_G2
 
         def _post_save(rf, dset):
             if dset.dataset_type == "Timepix4Dataset":
                 rf.correct_t0_for_timepix4(bin_time_s)
 
-        run_opts["save_post_save"] = _post_save
-        run_opts["debug_extra_keys"] = ("normalize_frame", "num_segments")
+        analysis["save_post_save"] = _post_save
+        analysis["debug_extra_keys"] = ("normalize_frame", "num_segments")
     elif analysis_type == "Twotime":
-        run_opts["correlation_post_kwargs"] = {"smooth_method": smooth}
-        run_opts["normalize_opts"] = {"skip_scattering": skip_scattering}
-        run_opts["debug_extra_keys"] = ("num_segments",)
+        analysis["correlation_post_kwargs"] = {"smooth_method": smooth}
     elif analysis_type == "Event":
-        run_opts["normalize_opts"] = {"skip_scattering": skip_scattering}
-        run_opts["debug_extra_keys"] = ("num_segments",)
 
         def _post_save(rf, dset):
             # EventCorrelator's delay_list/tau is already physically-scaled
@@ -400,27 +427,9 @@ def _build_run_args(
             # EventCorrelator.get_normalized_payloads) yields seconds.
             rf.correct_t0_for_timepix4(1e-9)
 
-        run_opts["save_post_save"] = _post_save
+        analysis["save_post_save"] = _post_save
 
-    return dict(
-        qpm=qpm,
-        device=device,
-        label=label,
-        config_key=f"{label}_config",
-        analysis_kwargs=analysis_kwargs,
-        result_kwargs_extras={
-            "qmap_fname": qmap,
-            "output_dir": output,
-            "overwrite": overwrite,
-            "prefix": prefix,
-        },
-        correlator_factory=_factory,
-        save_results=save_results,
-        meta_fname=meta_fname,
-        num_loaders=num_loaders,
-        verbose=verbose,
-        **run_opts,
-    )
+    return analysis
 
 
 def solve_correlation(
@@ -507,35 +516,25 @@ def solve_correlation(
 
     device = get_device(gpu_id)
 
-    # twotime needs flag_sort and forces crop_ratio_threshold=1.0
-    need_twotime = analysis_type in ("Twotime", "Both")
-    qpm_kwargs: dict = {}
-    if need_twotime:
-        if crop_ratio_threshold != 1.0:
-            logger.info(
-                "twotime needs the frames cropped to the valid pixels: "
-                f"crop_ratio_threshold {crop_ratio_threshold:.2f} -> 1.0"
-            )
-        crop_ratio_threshold = 1.0
-        qpm_kwargs.update(dq_selection=dq_selection, flag_sort=True)
-
-    qpm = create_qpm(qmap, device, crop_ratio_threshold, **qpm_kwargs)
+    qpm = create_qpm(qmap, device, crop_ratio_threshold)
 
     if verbose:
         qpm.describe()
         logger.info(f"device: {device}")
 
-    # --- shared build_run_args kwargs (save_results excluded: set per call site) ---
+    # "Both" computes multitau and twotime from the same pass over the frames
+    types = ("Multitau", "Twotime") if analysis_type == "Both" else (analysis_type,)
+    if "Twotime" in types:
+        # a qmap or a selection that twotime cannot use fails here, before
+        # any data is read
+        try:
+            qpm.get_sort_plan(dq_selection)
+        except Exception as e:
+            raise exc.QMapError from e
+
     shared = dict(
         qpm=qpm,
         device=device,
-        verbose=verbose,
-        num_loaders=num_loaders,
-        meta_fname=meta_fname,
-        qmap=qmap,
-        output=output,
-        overwrite=overwrite,
-        prefix=prefix,
         batch_size=batch_size,
         normalize_frame=normalize_frame,
         num_partial_g2=num_partial_g2,
@@ -543,107 +542,58 @@ def solve_correlation(
         save_G2=save_G2,
         bin_time_s=bin_time_s,
         smooth=smooth,
+        dq_selection=dq_selection,
+        analysis_kwargs=analysis_kwargs,
     )
+    if analysis_type == "Both":
+        # both correlators are on the device at the same time: the frame
+        # cache of twotime comes out of the memory multitau may use, and
+        # multitau has the scattering for the two
+        def twotime_memory(dset):
+            return TwotimeCorrelator.cache_size_gb(qpm, dset, dq_selection)
 
-    if analysis_type != "Both":
-        common_dset_kwargs = {
-            "device": device,
-            "mask_crop": qpm.mask_crop,
-            "avg_frame": avg_frame,
-            "begin_frame": begin_frame,
-            "end_frame": end_frame,
-            "stride_frame": stride_frame,
-            "signal_spill": signal_spill,
-        }
-        if analysis_type in ("Multitau", "Event"):
-            common_dset_kwargs["bin_time_s"] = bin_time_s
-            common_dset_kwargs["run_config_path"] = run_config_path
+        analyses = [
+            _build_analysis("Multitau", reserved_memory=twotime_memory, **shared),
+            _build_analysis("Twotime", scattering=False, **shared),
+        ]
+    else:
+        analyses = [_build_analysis(analysis_type, **shared)]
 
-        raw_files = load_raw_list(raw)
-        jobs = build_jobs(
-            raw_files,
-            num_segments,
-            begin_frame,
-            suffix,
-            common_dset_kwargs,
-            label=f"{analysis_type.lower()} ",
-        )
-        run_args = _build_run_args(
-            analysis_type,
-            analysis_kwargs=analysis_kwargs,
-            save_results=save_results,
-            **shared,
-        )
-        run_jobs(jobs, **run_args)
-        return
-
-    # --- "Both": run multitau then twotime per raw file, merge into one result ---
-    raw_files = load_raw_list(raw)
-
-    base_dset_kwargs = {
+    common_dset_kwargs = {
         "device": device,
         "mask_crop": qpm.mask_crop,
         "avg_frame": avg_frame,
         "begin_frame": begin_frame,
         "end_frame": end_frame,
         "stride_frame": stride_frame,
+        "signal_spill": signal_spill,
     }
-    multitau_dset_kwargs = {
-        **base_dset_kwargs,
-        "bin_time_s": bin_time_s,
-        "run_config_path": run_config_path,
-    }
+    if "Multitau" in types or "Event" in types:
+        common_dset_kwargs["bin_time_s"] = bin_time_s
+        common_dset_kwargs["run_config_path"] = run_config_path
 
-    multitau_analysis_kwargs = {**analysis_kwargs, "analysis_type": "Multitau"}
-    twotime_analysis_kwargs = {**analysis_kwargs, "analysis_type": "Twotime"}
-
-    mt_run_args = _build_run_args(
-        "Multitau",
-        analysis_kwargs=multitau_analysis_kwargs,
-        **shared,
-        save_results=False,
+    raw_files = load_raw_list(raw)
+    jobs = build_jobs(
+        raw_files,
+        num_segments,
+        begin_frame,
+        suffix,
+        common_dset_kwargs,
+        label=f"{analysis_type.lower()} ",
     )
-    tt_run_args = _build_run_args(
-        "Twotime",
-        analysis_kwargs=twotime_analysis_kwargs,
-        **shared,
-        save_results=False,
-        skip_scattering=True,
+    run_jobs(
+        jobs,
+        analyses,
+        qpm=qpm,
+        device=device,
+        result_kwargs_extras={
+            "qmap_fname": qmap,
+            "output_dir": output,
+            "overwrite": overwrite,
+            "prefix": prefix,
+        },
+        save_results=save_results,
+        meta_fname=meta_fname,
+        num_loaders=num_loaders,
+        verbose=verbose,
     )
-
-    n_files = len(raw_files)
-    for file_idx, raw_file in enumerate(raw_files, start=1):
-        t_file_start = time.perf_counter()
-        mt_jobs = build_jobs(
-            [raw_file],
-            num_segments,
-            begin_frame,
-            suffix,
-            multitau_dset_kwargs,
-            label="multitau ",
-        )
-        tt_jobs = build_jobs(
-            [raw_file],
-            num_segments,
-            begin_frame,
-            suffix,
-            base_dset_kwargs,
-            label="twotime ",
-        )
-
-        rf_kwargs_m, payloads_m = run_jobs(mt_jobs, **mt_run_args)
-        empty_gpu_cache(device)  # flush after multitau; twotime allocates next
-        rf_kwargs_t, payloads_t = run_jobs(tt_jobs, **tt_run_args)
-
-        rf_kwargs_m.update(rf_kwargs_t)
-        try:
-            with XpcsResult(**rf_kwargs_m) as result_file:
-                for item in payloads_m:
-                    result_file.append(item)
-                for item in payloads_t:
-                    result_file.append(item)
-        except Exception as e:
-            raise exc.ResultSavingError from e
-
-        elapsed = time.perf_counter() - t_file_start
-        log_job_status(file_idx, n_files, elapsed, f"saved: {result_file.fname}")

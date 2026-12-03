@@ -235,7 +235,7 @@ class EventCorrelator:
             # --avg-frame != 1 on the event path (get_events() always reads
             # the whole file). The corresponding frame_time (t0) override
             # that makes downstream tau*t0 scaling correct is in
-            # common.py's Event branch of _build_run_args.
+            # common.py's Event branch of _build_analysis.
             "multitau_config": {"stride_frame": 1, "avg_frame": 1},
         }
         # the CCF lag axis is identical across directions (same edges_ccf

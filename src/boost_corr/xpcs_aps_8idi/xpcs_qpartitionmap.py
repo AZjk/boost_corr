@@ -145,8 +145,6 @@ class XpcsQPartitionMap(object):
         self,
         qmap_fname,
         flag_fix=False,
-        flag_sort=False,
-        dq_selection=None,
         crop_ratio_threshold=0.5,
         device="cpu",
     ) -> None:
@@ -161,21 +159,15 @@ class XpcsQPartitionMap(object):
         self.sqmap = None
         self.mask = None
         self.det_size = None
-        self.qinfo = None
-        self.flag_sort = flag_sort
         self.load(flag_fix)
-        self.group_qmap(dq_selection)
+        self.group_qmap()
         self.mask_crop = self.update_mask_crop(crop_ratio_threshold)
 
-    def group_qmap(self, dq_selection=None):
+    def group_qmap(self):
         scount, snan_idx = find_bin_count(self.sqmap, self.sq_dim + 1)
-        if self.flag_sort:
-            # select and sort the qmap; good for twotime and multitau
-            mask_idx_1d, qinfo = self.select_sort(dq_selection)
-        else:
-            # don't sort the qmap; good for multitau
-            mask_idx_1d = np.where(self.mask.reshape(-1) == 1)[0]
-            qinfo = None
+        # the valid pixels in the detector order; the frames are cropped to
+        # them, for all the correlators
+        mask_idx_1d = np.where(self.mask.reshape(-1) == 1)[0]
 
         info_np = {
             "mask_idx_1d": mask_idx_1d,
@@ -192,10 +184,10 @@ class XpcsQPartitionMap(object):
 
         self.info_np = info_np
         self.info = info
-        self.qinfo = qinfo
         # derived from the maps above on first use; shared by all the datasets
         self.slot = {}
         self.g2_plan = None
+        self.sort_plan = {}
 
     def get_slot(self, key, size):
         if key not in self.slot:
@@ -244,8 +236,7 @@ class XpcsQPartitionMap(object):
         # omit dq = 0 which is not used
         dq_num = np.count_nonzero(np.bincount(self.dqmap.ravel())[1:])
         sq_num = np.count_nonzero(~self.info_np["snan_idx"])
-        order = "sorted by q bin" if self.flag_sort else "in detector order"
-        logger.info(f"q bins: {dq_num} dynamic, {sq_num} static, pixels {order}")
+        logger.info(f"q bins: {dq_num} dynamic, {sq_num} static")
         crop = "cropped to them" if self.mask_crop is not None else "not cropped"
         logger.info(
             f"valid pixels: {self.masked_pixels} of {self.mask.size} "
@@ -316,18 +307,40 @@ class XpcsQPartitionMap(object):
             self.dqmap[roi] = major_dq[self.sqmap[roi]]
         return sq_list.size == 0
 
+    def get_sort_plan(self, dq_selection=None):
+        """
+        the pixel layout twotime keeps the frames in: the slices of the q
+        bins, and frame_idx, the position of those pixels in the frames that
+        the datasets hand out
+        """
+        key = None if dq_selection is None else tuple(dq_selection)
+        if key in self.sort_plan:
+            return self.sort_plan[key]
+
+        frame_idx, plan = self.select_sort(dq_selection)
+        if self.mask_crop is not None:
+            # the frames only have the valid pixels, in the detector order
+            frame_idx = np.searchsorted(self.info_np["mask_idx_1d"], frame_idx)
+        plan["frame_idx"] = torch.as_tensor(frame_idx, device=self.device)
+        self.sort_plan[key] = plan
+        return plan
+
     def select_sort(self, dq_selection=None):
         """
-        group the sqmap and dqmap so that the pixels are continuous in memory
+        group the valid pixels of the selected dq bins by (dq, sq), so that
+        the pixels of a bin are continuous in memory. Returns the detector
+        index of the pixels in that order, and the slices of the bins in it
         """
-        dqmap = self.dqmap.ravel()
-        sqmap = self.sqmap.ravel()
+        valid_idx = self.info_np["mask_idx_1d"]
+        dqmap = self.dqmap.ravel()[valid_idx]
+        sqmap = self.sqmap.ravel()[valid_idx]
         num_dq, num_sq = self.dq_dim + 1, self.sq_dim + 1
         dq_count = np.bincount(dqmap, minlength=num_dq)
         sq_count = np.bincount(sqmap, minlength=num_sq)
 
         if dq_selection is None:
-            dq_selection = np.flatnonzero(dq_count)[1:].astype(dqmap.dtype)
+            # dq = 0 is not a bin
+            dq_selection = (np.flatnonzero(dq_count[1:]) + 1).astype(dqmap.dtype)
         dq_selection = [dq for dq in sorted(set(dq_selection)) if 0 <= dq < num_dq]
 
         # sort the selected pixels by (dq, sq); the stable sort keeps the
@@ -341,7 +354,7 @@ class XpcsQPartitionMap(object):
         if num_dq * num_sq <= 2**16:
             # numpy only has the radix sort for 16-bit integers
             key = key.astype(np.uint16)
-        mask_idx_1d_sort = pixel_idx[np.argsort(key, kind="stable")]
+        mask_idx_1d_sort = valid_idx[pixel_idx[np.argsort(key, kind="stable")]]
 
         info = {"dq_slc": [], "sq_slc": [], "dq_idx": [], "sq_idx": [], "dq_sq_map": {}}
 
@@ -362,6 +375,8 @@ class XpcsQPartitionMap(object):
                 start = stop
 
         dq_idx = info["dq_idx"]
+        if not dq_idx:
+            raise ValueError("no valid pixel is in the selected dynamic q bins")
         total_dq, dq_min, dq_max = len(dq_idx), min(dq_idx), max(dq_idx)
         logger.info(f"dynamic q bins selected: {total_dq} ({dq_min} to {dq_max})")
         return mask_idx_1d_sort, info

@@ -1,0 +1,289 @@
+#!/usr/bin/env python
+"""End-to-end tests of solve_correlation for Multitau, Twotime and Both.
+
+The datasets crop the frames to the valid pixels in the detector order, the
+same for all the correlators; twotime sorts each batch by q bin on its own.
+The c2 maps are compared with a per-bin reference that reads the pixels of a
+bin from the maps, so a pixel that ends up in the wrong bin shows.
+"""
+import glob
+import os
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import h5py
+import hdf5plugin
+import numpy as np
+
+from boost_corr.correlator import TwotimeCorrelator
+from boost_corr.xpcs_aps_8idi.correlation import common, solve_correlation
+from boost_corr.xpcs_aps_8idi.xpcs_qpartitionmap import XpcsQPartitionMap
+
+DET_SIZE = (32, 48)
+FRAME_NUM = 96
+
+SCATTERING = (
+    "xpcs/spatial_mean/intensity_vs_time",
+    "xpcs/temporal_mean/scattering_1d",
+    "xpcs/temporal_mean/scattering_1d_segments",
+    "xpcs/temporal_mean/scattering_2d",
+)
+
+
+def make_maps():
+    """three rings of four sectors; valid pixels that are in no bin around
+    them, and the corners are masked"""
+    y, x = np.indices(DET_SIZE)
+    r = np.hypot(y - DET_SIZE[0] / 2, x - DET_SIZE[1] / 2)
+    phi = np.arctan2(y - DET_SIZE[0] / 2, x - DET_SIZE[1] / 2)
+    dqmap = np.where((r >= 4) & (r < 16), r // 4, 0).astype(np.uint32)
+    sector = np.clip(((phi + np.pi) / (2 * np.pi) * 4).astype(np.uint32), 0, 3)
+    sqmap = np.where(dqmap > 0, (dqmap - 1) * 4 + sector + 1, 0).astype(np.uint32)
+    mask = (r < 22).astype(np.uint32)
+    return dqmap, sqmap, mask
+
+
+def make_frames(dqmap, sqmap):
+    """Every dq bin blinks with its own period: half of the pixels of each sq
+    bin with the wave, the other half against it. The frame normalization of
+    twotime leaves the blinking in, and c2 is far from 1 and different in
+    every bin. The counts are exact in bfloat16.
+    """
+    rng = np.random.default_rng(11)
+    t = np.arange(FRAME_NUM)
+    frames = rng.poisson(3.0, (FRAME_NUM,) + DET_SIZE).astype(np.uint16)
+    for dq in range(1, int(dqmap.max()) + 1):
+        wave = np.where((t // (3 + 2 * dq)) % 2 == 0, 1, -1)
+        for sq in np.unique(sqmap[dqmap == dq]):
+            pixels = np.flatnonzero(sqmap.ravel() == sq)
+            sign = np.where(np.arange(len(pixels)) % 2 == 0, 1, -1)
+            value = 10 + 8 * wave[:, None] * sign[None, :]
+            frames.reshape(FRAME_NUM, -1)[:, pixels] = value
+    return frames
+
+
+def reference_c2(frames, dqmap, sqmap, mask, dq):
+    """c2 of a dq bin in float64: every frame is divided by its average over
+    each sq bin, then c2 = <I(t1) I(t2)> / (<I(t1)> <I(t2)>) over the bin"""
+    frames = frames.reshape(frames.shape[0], -1).astype(np.float64)
+    valid = mask.ravel() > 0
+    roi = valid & (dqmap.ravel() == dq)
+    series = []
+    for sq in np.unique(sqmap.ravel()[roi]):
+        x = frames[:, valid & (sqmap.ravel() == sq)]
+        series.append(x / x.mean(axis=1, keepdims=True))
+    x = np.hstack(series)
+    total = x.sum(axis=1)
+    return x @ x.T * x.shape[1] / np.outer(total, total)
+
+
+def diagonal_average(c2):
+    n = c2.shape[0]
+    lag = np.abs(np.arange(n)[:, None] - np.arange(n)[None, :])
+    return np.bincount(lag.ravel(), weights=c2.ravel()) / np.bincount(lag.ravel())
+
+
+def read_result(fname):
+    data = {}
+
+    def visit(name, obj):
+        if not isinstance(obj, h5py.Dataset) or obj.dtype.kind not in "iuf":
+            return
+        if name.startswith("xpcs/qmap") or "/config/" in name:
+            return
+        if name.startswith("xpcs/"):
+            data[name] = obj[()]
+
+    with h5py.File(fname, "r") as f:
+        f.visititems(visit)
+    return data
+
+
+class TestSolveCorrelation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmpdir = tempfile.mkdtemp()
+        cls.dqmap, cls.sqmap, cls.mask = make_maps()
+        cls.frames = make_frames(cls.dqmap, cls.sqmap)
+        cls.raw = os.path.join(cls.tmpdir, "raw.h5")
+        with h5py.File(cls.raw, "w") as f:
+            f.create_dataset("/entry/data/data", data=cls.frames,
+                             chunks=(1,) + DET_SIZE, **hdf5plugin.Bitshuffle())
+        cls.meta = os.path.join(cls.tmpdir, "raw_metadata.hdf")
+        with h5py.File(cls.meta, "w") as f:
+            f["/entry/schema_version"] = "nexus"
+        cls.qmap = os.path.join(cls.tmpdir, "qmap.h5")
+        with h5py.File(cls.qmap, "w") as f:
+            f["/qmap/dynamic_roi_map"] = cls.dqmap
+            f["/qmap/static_roi_map"] = cls.sqmap
+            f["/qmap/mask"] = cls.mask
+        cls.cache = {}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmpdir)
+
+    def solve(self, analysis_type, **kwargs):
+        """the datasets of the result files of a run, one dict per file"""
+        key = (analysis_type,) + tuple(sorted(kwargs.items(), key=repr))
+        if repr(key) not in self.cache:
+            output = tempfile.mkdtemp(dir=self.tmpdir)
+            solve_correlation(
+                analysis_type=analysis_type, qmap=self.qmap, raw=[self.raw],
+                meta_fname=self.meta, output=output, gpu_id=-1, num_loaders=2,
+                **kwargs)
+            files = sorted(glob.glob(os.path.join(output, "*.hdf")))
+            self.cache[repr(key)] = [read_result(f) for f in files]
+        return self.cache[repr(key)]
+
+    def check_twotime(self, res, bins, frames=None):
+        frames = self.frames if frames is None else frames
+        np.testing.assert_array_equal(res["xpcs/twotime/processed_bins"], bins)
+        maps = sorted(k for k in res if "/correlation_map/" in k)
+        self.assertEqual(len(maps), len(bins))
+        g2 = res["xpcs/twotime/normalized_g2"]
+        self.assertEqual(g2.shape, (frames.shape[0], len(bins)))
+        for n, (key, dq) in enumerate(zip(maps, bins)):
+            ref = reference_c2(frames, self.dqmap, self.sqmap, self.mask, dq)
+            # the blinking is in: this is not a flat map
+            self.assertGreater(ref.max() - ref.min(), 1.0)
+            # the frames are kept in bfloat16, which has 8 bits
+            np.testing.assert_allclose(res[key], np.triu(ref), atol=0.03)
+            np.testing.assert_allclose(g2[:, n], diagonal_average(ref), atol=0.03)
+
+    def check_scattering(self, res, cropped):
+        frames = self.frames.reshape(FRAME_NUM, -1).astype(np.float64)
+        valid = self.mask.ravel() > 0
+        saxs_2d = frames.mean(axis=0) * valid
+        np.testing.assert_allclose(
+            res["xpcs/temporal_mean/scattering_2d"].ravel(), saxs_2d, rtol=1e-6)
+        # the average of a frame is over the pixels the dataset hands out
+        intt = frames[:, valid].mean(axis=1) if cropped else frames.mean(axis=1)
+        index, value = res["xpcs/spatial_mean/intensity_vs_time"]
+        np.testing.assert_array_equal(index, np.arange(FRAME_NUM))
+        np.testing.assert_allclose(value, intt, rtol=1e-6)
+        # 12 segments of 8 frames, which add up to the whole
+        saxs_1d = res["xpcs/temporal_mean/scattering_1d"]
+        segments = res["xpcs/temporal_mean/scattering_1d_segments"]
+        self.assertEqual(segments.shape, (12, saxs_1d.shape[1]))
+        np.testing.assert_allclose(segments.sum(axis=0), saxs_1d[0], rtol=1e-5)
+
+    def test_twotime(self):
+        # the frames are cropped to the valid pixels at 1.0, and not at 0.0
+        for crop in (1.0, 0.0):
+            with self.subTest(crop_ratio_threshold=crop):
+                (res,) = self.solve("Twotime", crop_ratio_threshold=crop)
+                self.check_twotime(res, [1, 2, 3])
+                self.check_scattering(res, cropped=crop == 1.0)
+                self.assertFalse(any("/multitau/" in k for k in res))
+
+    def test_twotime_dq_selection(self):
+        for crop in (1.0, 0.0):
+            with self.subTest(crop_ratio_threshold=crop):
+                (res,) = self.solve("Twotime", crop_ratio_threshold=crop,
+                                    dq_selection=[3, 1])
+                self.check_twotime(res, [1, 3])
+                # the scattering does not depend on the selection
+                self.check_scattering(res, cropped=crop == 1.0)
+
+    def test_twotime_dqmap_smooth(self):
+        (res,) = self.solve("Twotime", crop_ratio_threshold=1.0, smooth="dqmap")
+        self.assertEqual(len([k for k in res if "/correlation_map/" in k]), 3)
+
+    def test_multitau_and_twotime_have_the_same_scattering(self):
+        for crop in (1.0, 0.0):
+            with self.subTest(crop_ratio_threshold=crop):
+                (multitau,) = self.solve("Multitau", crop_ratio_threshold=crop)
+                (twotime,) = self.solve("Twotime", crop_ratio_threshold=crop)
+                self.check_scattering(multitau, cropped=crop == 1.0)
+                for key in SCATTERING:
+                    np.testing.assert_allclose(multitau[key], twotime[key], rtol=1e-6)
+
+    def check_both(self, both, multitau, twotime):
+        self.assertEqual(set(both), set(multitau) | set(twotime))
+        for key, value in both.items():
+            ref = twotime[key] if "/twotime/" in key else multitau[key]
+            np.testing.assert_allclose(value, ref, rtol=1e-6, err_msg=key)
+
+    def test_both_is_multitau_and_twotime(self):
+        for kwargs in (
+            dict(crop_ratio_threshold=1.0),
+            dict(crop_ratio_threshold=0.0),
+            dict(crop_ratio_threshold=1.0, dq_selection=[2]),
+            dict(crop_ratio_threshold=1.0, avg_frame=2, stride_frame=2),
+        ):
+            with self.subTest(**kwargs):
+                (both,) = self.solve("Both", **kwargs)
+                (multitau,) = self.solve("Multitau", **kwargs)
+                (twotime,) = self.solve("Twotime", **kwargs)
+                self.check_both(both, multitau, twotime)
+                # the dq selection is for twotime; multitau has all the bins
+                self.assertEqual(both["xpcs/multitau/normalized_g2"].shape[1], 3)
+                # a bin that is not computed has g2 = 0
+                self.assertTrue(np.all(both["xpcs/multitau/normalized_g2"][0] > 0))
+
+    def test_both_with_segments(self):
+        kwargs = dict(crop_ratio_threshold=1.0, num_segments=2)
+        both = self.solve("Both", **kwargs)
+        multitau = self.solve("Multitau", **kwargs)
+        twotime = self.solve("Twotime", **kwargs)
+        self.assertEqual(len(both), 2)
+        half = FRAME_NUM // 2
+        for n in range(2):
+            self.check_both(both[n], multitau[n], twotime[n])
+            self.check_twotime(both[n], [1, 2, 3],
+                               frames=self.frames[n * half : (n + 1) * half])
+
+    def test_bad_dq_selection_fails_before_the_data_is_read(self):
+        from boost_corr.xpcs_aps_8idi.exceptions import QMapError
+        for analysis_type in ("Twotime", "Both"):
+            with self.subTest(analysis_type=analysis_type):
+                with patch.object(common, "create_dataset") as create_dataset:
+                    with self.assertRaises(QMapError) as ctx:
+                        solve_correlation(
+                            analysis_type=analysis_type, qmap=self.qmap,
+                            raw=[self.raw], meta_fname=self.meta, gpu_id=-1,
+                            dq_selection=[99])
+                self.assertFalse(create_dataset.called)
+                self.assertIn("no valid pixel", str(ctx.exception.__cause__))
+
+    def test_both_shares_the_memory_limit(self):
+        # both correlators are on the device at once: the frame cache of
+        # twotime comes out of the memory that multitau may use
+        class Dset:
+            frame_num = 4096
+            det_size = DET_SIZE
+
+        qpm = XpcsQPartitionMap(self.qmap, crop_ratio_threshold=1.0)
+        cache_gb = TwotimeCorrelator.cache_size_gb(qpm, Dset, [1, 3])
+        pixel_num = int(np.sum((self.mask > 0) & np.isin(self.dqmap, [1, 3])))
+        self.assertAlmostEqual(cache_gb, 4096 * pixel_num * 2 / 1024**3)
+
+        def analyses_of(analysis_type):
+            with patch.object(common, "run_jobs") as run_jobs:
+                solve_correlation(
+                    analysis_type=analysis_type, qmap=self.qmap, raw=[self.raw],
+                    meta_fname=self.meta, gpu_id=-1, crop_ratio_threshold=1.0,
+                    dq_selection=[1, 3], max_memory=2.0)
+            return run_jobs.call_args.args[1]
+
+        multitau, twotime = analyses_of("Both")
+        self.assertEqual((multitau["label"], twotime["label"]),
+                         ("multitau", "twotime"))
+        correlator = multitau["correlator_factory"](Dset)
+        self.assertAlmostEqual(correlator.max_memory, 2.0 - cache_gb)
+        self.assertIsNotNone(correlator.scattering)
+        # the scattering comes from multitau alone
+        self.assertIsNone(twotime["correlator_factory"](Dset).scattering)
+        self.assertTrue(twotime["normalize_opts"]["skip_scattering"])
+
+        (multitau,) = analyses_of("Multitau")
+        self.assertEqual(multitau["correlator_factory"](Dset).max_memory, 2.0)
+        (twotime,) = analyses_of("Twotime")
+        self.assertIsNotNone(twotime["correlator_factory"](Dset).scattering)
+
+
+if __name__ == "__main__":
+    unittest.main()

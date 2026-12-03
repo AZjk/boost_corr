@@ -4,9 +4,9 @@ import time
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
-from tqdm import tqdm, trange
+from tqdm import tqdm
 
+from .base import FrameCorrelator
 from .utils import gen_tau_bin, is_power_two, sort_tau_bin
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,7 @@ def compute_queue(levels_num, queue_size, queue_level):
     return y
 
 
-class MultitauCorrelator(object):
+class MultitauCorrelator(FrameCorrelator):
     def __init__(
         self,
         det_size,
@@ -55,18 +55,11 @@ class MultitauCorrelator(object):
         max_count=7,
         num_partial_g2=0,
         qpm=None,
+        scattering=True,
     ) -> None:
-        self.det_size = det_size
+        super().__init__(det_size, frame_num, device, mask_crop, scattering)
         self.is_sparse = False
         self.max_memory = max_memory
-
-        self.mask_crop = mask_crop
-        if self.mask_crop is not None:
-            self.pixel_num = mask_crop.shape[0]
-        else:
-            self.pixel_num = det_size[0] * det_size[1]
-
-        self.frame_num = frame_num
         self.normalize_frame = normalize_frame
 
         assert isinstance(queue_size, int), "queue_size must be an integer"
@@ -83,9 +76,6 @@ class MultitauCorrelator(object):
 
         self.tau_rev = tau_max
         self.dtype_list = compute_dtype(max_count, levels)
-
-        # self.device = torch.device(device_type)
-        self.device = device
 
         self.ct = [None for n in range(levels_num)]
         self.tau_all = []
@@ -129,14 +119,6 @@ class MultitauCorrelator(object):
         # advanced flag
         self.ad = [False] * levels_num
 
-        self.par_level = 0
-        while self.frame_num // (2**self.par_level) > 16:
-            self.par_level += 1
-
-        # self.intt = torch.zeros(size=(frame_num, 2), dtype=torch.float32)
-        self.intt = []
-        self.saxs_2d = torch.zeros_like(self.ct_overflow)
-        self.saxs_2d_par = []
         self.g2_partial = []
 
         self.levels = levels
@@ -156,6 +138,7 @@ class MultitauCorrelator(object):
             qpm=qpm,
             num_partial_g2=kwargs.get("num_partial_g2", 0),
             max_memory=kwargs.get("max_memory", 36.0),
+            scattering=kwargs.get("scattering", True),
         )
 
     def describe(self):
@@ -166,13 +149,14 @@ class MultitauCorrelator(object):
         auto, size, level = self.queue_info
         logger.info(
             f"queue: {size} frames, halved every {level} levels"
-            f"{' (auto)' if auto else ''}, memory limit {self.max_memory} GB"
+            f"{' (auto)' if auto else ''}, memory limit {self.max_memory:.2f} GB"
         )
         dlist = [str(x[0]).replace("torch.", "") for x in self.dtype_list]
         counts = [f"{dlist.count(x)} x {x}" for x in sorted(set(dlist))]
         logger.info(f"level buffers: {', '.join(counts)}")
 
     def reset(self):
+        super().reset()
         for n in range(self.levels_num):
             self.ct[n].zero_()
 
@@ -186,9 +170,6 @@ class MultitauCorrelator(object):
 
         # advanced flag
         self.ad = [False] * self.levels_num
-        self.intt = []
-        self.saxs_2d.zero_()
-        self.saxs_2d_par = []
         self.current_frame = 0
 
     def auto_set_queue(self, min_queue_size, overhead=0.25):
@@ -248,6 +229,7 @@ class MultitauCorrelator(object):
         # convert raw input (likely uint16) to float
         # prefer to pass an input with size of 1/N queue size
         # x = x.float()
+        x = self.accept(x)
         if self.num_partial_g2 > 0:
             prev_seg = self.current_frame // (self.frame_num // self.num_partial_g2)
             self.current_frame += x.shape[0]
@@ -294,14 +276,9 @@ class MultitauCorrelator(object):
         if end - beg <= 0:
             return None
 
-        if level == 0:
-            # sl = slice(self.current_frame - end + beg, self.current_frame)
+        if level == 0 and self.normalize_frame:
             intt = torch.mean(self.ct[level][beg:end].float(), dim=1)
-            self.intt.append(intt)
-            batch_sum = torch.sum(self.ct[level][beg:end].float(), dim=0)
-            self.saxs_2d += batch_sum
-            if self.normalize_frame:
-                self.ct[level][beg:end] /= intt.reshape(end - beg, 1)
+            self.ct[level][beg:end] /= intt.reshape(end - beg, 1)
 
         for tau, tid, _ in self.tau_in_level[level]:
             sl1 = slice(beg - tau, end - tau)
@@ -330,9 +307,6 @@ class MultitauCorrelator(object):
             for tau, tid, _ in self.tau_in_level[level]:
                 sl = slice(end - tau, end)
                 self.g2[tid, 2] -= torch.sum(self.ct[level][sl], dim=0)
-
-        if level == self.par_level:
-            self.saxs_2d_par.append(self.ct[level][beg:end].clone().detach())
 
         # the number of elements should be an even number for all; but the
         # last call can be an odd number; advance the event; the left element
@@ -405,54 +379,10 @@ class MultitauCorrelator(object):
                 self.g2[tid, 0] /= eff_length * 2 ** (level * 2)
                 self.g2[tid, 1:3] += tot
                 self.g2[tid, 1:3] /= eff_length * 2**level
-
-        # get saxs2d
-        # self.saxs_2d = torch.unsqueeze(tot / self.frame_num, 0)
-        self.saxs_2d /= self.frame_num
-        if len(self.saxs_2d_par) > 0:
-            self.saxs_2d_par = torch.vstack(self.saxs_2d_par) / self.frame_num
-        else:
-            self.saxs_2d_par = torch.unsqueeze(self.saxs_2d, 0)
         return
 
-    def process_dataset(self, ds, verbose=True, use_loader=False, num_workers=16):
-        if not use_loader:
-            xrange = trange if verbose else range
-            for n in xrange(len(ds)):
-                self.process(ds[n])
-        else:
-            # only pin memory if using GPU for computing
-            pin_memory = self.device != "cpu"
-            dl = DataLoader(
-                ds,
-                batch_size=None,
-                pin_memory=pin_memory,
-                num_workers=num_workers,
-                prefetch_factor=4,
-            )
-            logger.info(f"using {num_workers} workers to load data")
-
-            if verbose:
-                container = tqdm(dl, total=len(ds), desc="progress")
-            else:
-                container = dl
-
-            for x in container:
-                x = x.to(self.device, non_blocking=True)
-                self.process(x)
-
     def get_results(self):
-        intt = torch.hstack(self.intt).float()
-        tline = torch.arange(intt.shape[0], device=intt.device)
-        intt = torch.vstack([tline, intt])
-
-        output_scattering = {
-            "saxs_2d": self.saxs_2d.float(),
-            "saxs_2d_par": self.saxs_2d_par.float(),
-            "intensity_vs_time": intt.float(),
-            "mask_crop": self.mask_crop,
-        }
-
+        output_scattering = self.get_scattering()
         output_multitau = {
             "G2": self.g2.float(),
             "mask_crop": self.mask_crop,
@@ -464,7 +394,7 @@ class MultitauCorrelator(object):
         """Return a list of normalized payload dicts ready to write."""
         output_scattering, output_multitau = self.get_results()
         payloads = []
-        if not skip_scattering:
+        if not skip_scattering and output_scattering is not None:
             payloads.append(qpm.normalize_scattering(output_scattering))
         payloads.append(qpm.normalize_multitau(output_multitau, save_G2=save_G2))
         payloads.append(self.get_partial_g2())

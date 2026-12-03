@@ -1,8 +1,8 @@
 import logging
 
 import torch
-from torch.utils.data import DataLoader
-from tqdm import tqdm, trange
+
+from .base import FrameCorrelator
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,13 @@ def compute_diagonal_average(index, weights):
     return tot / pts
 
 
-class TwotimeCorrelator:
+class TwotimeCorrelator(FrameCorrelator):
+    """
+    The frames are kept with the pixels grouped by q bin, so that the bins
+    are the slices qinfo lists. frame_idx is the position of those pixels in
+    the frames that come in; without it the frames must have that layout.
+    """
+
     def __init__(
         self,
         qinfo,
@@ -48,7 +54,10 @@ class TwotimeCorrelator:
         device="cpu",
         method="normal",
         dtype=torch.bfloat16,
+        frame_idx=None,
+        scattering=True,
     ) -> None:
+        super().__init__(det_size, frame_num, device, mask_crop, scattering)
 
         self.dq_idx = qinfo["dq_idx"]
         self.dq_slc = qinfo["dq_slc"]
@@ -56,21 +65,18 @@ class TwotimeCorrelator:
         self.sq_slc = qinfo["sq_slc"]
         # self.dq_sq_map = qinfo['dq_sq_map']
 
-        self.det_size = det_size
-        self.pixel_num = self.det_size[0] * self.det_size[1]
-
-        self.device = device
-        self.frame_num = frame_num
         self.method = method
         self.dtype = dtype
 
-        if mask_crop is None:
-            mask_crop = torch.ones(det_size, device=self.device, dtype=torch.bool)
-            mask_crop = mask_crop.reshape(-1)
-        self.mask_crop = mask_crop
-
         valid_size = self.dq_slc[-1].stop
-        assert valid_size == mask_crop.numel(), f"mask_crop must equal to valid_size"
+        if frame_idx is None:
+            assert valid_size == self.pixel_num, (
+                "the frames must have the pixels of the q bins, or pass frame_idx"
+            )
+        else:
+            frame_idx = torch.as_tensor(frame_idx, device=device).long()
+            assert valid_size == frame_idx.numel(), "frame_idx must match the q bins"
+        self.frame_idx = frame_idx
 
         num_dq = len(self.dq_slc)
         if self.method == "normal":
@@ -87,8 +93,6 @@ class TwotimeCorrelator:
 
         self.window = window
 
-        self.frame_sum = None
-        self.pixel_sum = None
         self.g2full = []
         self.g2partial = []
         # smooth data
@@ -97,15 +101,25 @@ class TwotimeCorrelator:
 
     @classmethod
     def from_config(cls, qpm, dset, device, **kwargs):
+        plan = qpm.get_sort_plan(kwargs.get("dq_selection"))
         return cls(
-            qinfo=qpm.qinfo,
+            qinfo=plan,
             frame_num=dset.frame_num,
             det_size=dset.det_size,
             method="normal",
             mask_crop=qpm.mask_crop,
             window=kwargs.get("window", 1024),
             device=device,
+            frame_idx=plan["frame_idx"],
+            scattering=kwargs.get("scattering", True),
         )
+
+    @staticmethod
+    def cache_size_gb(qpm, dset, dq_selection=None):
+        """the memory the frame cache takes for this dataset, in GB"""
+        pixel_num = qpm.get_sort_plan(dq_selection)["frame_idx"].numel()
+        # 2 bytes per pixel for bfloat16
+        return dset.frame_num * pixel_num * 2 / 1024**3
 
     def describe(self):
         logger.info(
@@ -118,19 +132,23 @@ class TwotimeCorrelator:
         )
 
     def reset(self):
+        super().reset()
         self.cache.zero_()
         self.cache_ptr = 0
         if self.method == "window":
             self.c2.zero_()
             self.c2_ptr = 0
-        self.frame_sum = None
-        self.pixel_sum = None
         self.g2full = []
         self.g2partial = []
         self.sdata = None
         self.c2_idx = 1
 
     def process(self, x):
+        x = self.accept(x)
+        if self.frame_idx is not None:
+            # a batch at a time; the sorted copy of all the frames would
+            # take as much memory as the cache
+            x = x[:, self.frame_idx]
         if self.method == "normal":
             sz = x.shape[0]
             self.cache[self.cache_ptr : self.cache_ptr + sz] = x
@@ -139,50 +157,6 @@ class TwotimeCorrelator:
             #     self.calc_normal_twotime()
         elif self.method == "window":
             self.process_window(x)
-
-    def process_dataset(self, ds, verbose=True, use_loader=False, num_workers=16):
-        if not use_loader:
-            xrange = trange if verbose else range
-            for n in xrange(len(ds)):
-                self.process(ds[n])
-        else:
-            # only pin memory if using GPU for computing
-            pin_memory = self.device != "cpu"
-            dl = DataLoader(ds, batch_size=None, pin_memory=pin_memory, num_workers=num_workers, prefetch_factor=4)
-            logger.info(f"using {num_workers} workers to load data")
-
-            if verbose:
-                container = tqdm(dl, total=len(ds), desc="progress")
-            else:
-                container = dl
-
-            for x in container:
-                x = x.to(self.device, non_blocking=True)
-                self.process(x)
-
-    def compute_average(self, num_part=10):
-        pixel_sum_par = torch.zeros(num_part, self.pixel_num, dtype=self.dtype, device=self.device)
-        self.pixel_sum = torch.zeros_like(pixel_sum_par[0])
-
-        frame_len = self.frame_num // num_part
-        for n in range(num_part):
-            if n == num_part - 1:
-                sl = slice(n * frame_len, self.frame_num)  # last part
-            else:
-                sl = slice(n * frame_len, (n + 1) * frame_len)
-            part_sum = torch.sum(self.cache[sl], axis=0)
-            self.pixel_sum[self.mask_crop] += part_sum
-            pixel_sum_par[n, self.mask_crop] = part_sum / (sl.stop - sl.start)
-
-        self.pixel_sum /= self.frame_num
-        self.pixel_sum = self.pixel_sum.reshape(*self.det_size)
-        self.pixel_sum_par = pixel_sum_par.reshape(num_part, *self.det_size)
-
-        frame_sum_val = torch.mean(self.cache, axis=1)
-        # self.cache /= frame_sum_val.reshape(-1, 1)
-
-        frame_sum_xax = torch.arange(self.frame_num, device=self.device)
-        self.frame_sum = torch.stack([frame_sum_xax, frame_sum_val])
 
     def compute_smooth_data(self, mode="sqmap"):
         if mode == "sqmap":
@@ -231,8 +205,6 @@ class TwotimeCorrelator:
 
     def post_process(self, smooth_method=None, **kwargs):
         # self.cache = self.cache.float()
-        # saxs2d
-        self.compute_average()
         # smooth data
         self.compute_smooth_data(smooth_method)
 
@@ -242,7 +214,7 @@ class TwotimeCorrelator:
     def get_normalized_payloads(self, qpm, skip_scattering=False, **kwargs):
         """Yield normalized payload dicts ready to write (lazy: c2 computed during iteration)."""
         raw_scattering, twotime_gen = self.get_results()
-        if not skip_scattering:
+        if not skip_scattering and raw_scattering is not None:
             yield qpm.normalize_scattering(raw_scattering)
         yield from twotime_gen
 
@@ -259,16 +231,6 @@ class TwotimeCorrelator:
             if isinstance(v, torch.Tensor):
                 results[k] = v.cpu().numpy()
         yield results
-
-    def get_scattering(self):
-        num_par = self.pixel_sum_par.shape[0]
-        saxs = {
-            "saxs_2d": self.pixel_sum.reshape(-1)[self.mask_crop].float(),
-            "saxs_2d_par": self.pixel_sum_par.reshape(num_par, -1)[:, self.mask_crop].float(),
-            "mask_crop": self.mask_crop,
-            "intensity_vs_time": self.frame_sum.float(),
-        }
-        return saxs
 
     def calc_normal_twotime(self, num_partials=5):
         diag_mat = create_diagonal_index(self.frame_num, device=self.device)
