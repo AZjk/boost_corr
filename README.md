@@ -243,7 +243,7 @@ Options:
 
 ```python
 import torch
-from boost_corr import MultitauCorrelator
+from boost_corr.correlator import MultitauCorrelator
 
 # Check version
 import boost_corr
@@ -265,39 +265,70 @@ for n in range(frame_num):
 
 # Get results
 mc.post_process()
-result = mc.get_results()
+scattering, multitau = mc.get_results()
 
-print(f"Correlation shape: {result['g2'].shape}")
+# G2, IP and IF for every delay and pixel; g2 = G2 / (IP * IF)
+G2 = multitau['G2']
+g2 = G2[:, 0] / (G2[:, 1] * G2[:, 2])
+print(f"Delays in frames: {multitau['tau']}")
+print(f"Correlation shape: {g2.shape}")
 ```
 
 #### Two-time Correlation
 
 ```python
-from boost_corr import TwotimeCorrelator
+import numpy as np
+import torch
+from boost_corr.correlator import TwotimeCorrelator
+from boost_corr.xpcs_aps_8idi.xpcs_qpartitionmap import XpcsQPartitionMap
+
+frame_num = 1024
+device = 'cuda:0'  # Use 'cpu' for CPU-only
+
+# The qmap has the q bins. The correlator takes the frames as the datasets
+# hand them out: cropped to the valid pixels, in the detector order, if
+# qpm.mask_crop is set, and the whole detector otherwise.
+qpm = XpcsQPartitionMap('/data/qmap.h5', device=device)
+plan = qpm.get_sort_plan()  # get_sort_plan([1, 2, 5]) for some dynamic q bins
 
 # Create two-time correlator
-tc = TwotimeCorrelator(frame_num=frame_num, det_size=det_size, device=device)
+tc = TwotimeCorrelator(
+    qinfo=plan,
+    frame_num=frame_num,
+    det_size=qpm.det_size,
+    mask_crop=qpm.mask_crop,
+    frame_idx=plan['frame_idx'],  # sorts every batch by q bin
+    device=device,
+)
 
-# Process frames
+# Process frames, in batches of the shape (frames, pixels)
 for n in range(frame_num):
-    frame = torch.rand(det_size, device=device).reshape(1, -1)
+    frame = torch.rand(qpm.det_size, device=device).reshape(1, -1)
+    if qpm.mask_crop is not None:
+        frame = frame[:, qpm.mask_crop]
     tc.process(frame)
 
-# Get results
-tc.post_process()
-result = tc.get_results()
+# Get results: one c2 map per dynamic q bin, then the g2 of all the bins.
+# The maps are computed one at a time, while the loop runs.
+tc.post_process(smooth_method='sqmap')
+scattering, c2_maps = tc.get_results()
+for item in c2_maps:
+    for key, value in item.items():
+        print(key, np.shape(value))
 ```
 
 #### Using with Real XPCS Data
 
 ```python
-from boost_corr.xpcs_aps_8idi.gpu_corr_multitau import solve_multitau
+from boost_corr.xpcs_aps_8idi.correlation import solve_correlation
 
-result = solve_multitau(
-    raw='/data/sample_001.h5',
+# The results are saved to /results/sample_001_results.hdf
+solve_correlation(
+    analysis_type='Multitau',  # 'Multitau', 'Twotime' or 'Both'
+    raw=['/data/sample_001.h5'],  # A list of raw files
     qmap='/data/qmap.h5',
     output='/results',
-    gpu_id=0,
+    gpu_id=0,  # Use -1 for CPU-only
     begin_frame=0,
     end_frame=-1,
     stride_frame=1,
