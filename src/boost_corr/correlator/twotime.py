@@ -4,23 +4,28 @@ c2 of a bin of n pixels, I(t, p) being its intensities after the smoothing::
 
     c2(t1, t2) = n * sum_p I(t1, p) I(t2, p) / (sum_p I(t1, p) * sum_p I(t2, p))
 
-g2 of the bin is the mean of every diagonal of c2, and is always stored.
-``storage`` says how c2 itself is:
+g2 of the bin is the mean of every diagonal of c2, and is always stored, from
+c2 as it was computed. ``storage`` says how c2 itself is:
 
-* "full" (schema version 1): the upper triangle of c2 of every bin.
-* "auto" (schema version 2, zstd): the triangle as well for a run of up to
-  ``full_frames`` frames. A longer run stores every bin in the form that takes
-  the fewest bytes, found by compressing a few samples of each:
+* "upper-triangle" (schema version 1, lzf): the upper triangle of c2 of every
+  bin, float32. Its size grows with frames squared.
+* "upper-triangle-bfloat16": the same triangle with its values rounded to
+  bfloat16, 8 significant bits, in a float32 dataset: a quarter of the bytes
+  or less on real runs. The one form that is not exact; the dataset has the
+  attribute ``significant_bits``.
+* "sparse": the photon counts of every bin as CSR by frame.
+* "dense": the photon counts of every bin, (frames, pixels).
+* "auto": the triangle for a run of up to ``full_frames`` frames. A longer
+  run stores every bin in the one of the three exact forms (triangle, sparse,
+  dense) that takes the fewest bytes, found by compressing a few samples of
+  each.
 
-  - "c2": the upper triangle, whose size grows with frames squared;
-  - "raw_dense": the photon counts of the bin, (frames, pixels), in the
-    narrowest integers that hold them;
-  - "raw_sparse": the same counts as CSR by frame.
-
-  All three are exact: c2 is formed again from the counts as it was here
-  (``boost_corr.xpcs_aps_8idi.twotime_result``). A bin stored by its counts
-  also gets a preview, c2 averaged over blocks of frames, at most
-  ``preview_size`` blocks a side, with the frame edges of the blocks.
+All but the first are schema version 2, zstd, and say in ``stored_form`` how
+every bin is stored: "c2", "raw_sparse" or "raw_dense". The counts are in the
+narrowest integers that hold them, and c2 is formed again from them as it was
+here (``boost_corr.xpcs_aps_8idi.twotime_result``). A bin stored by its
+counts also gets a preview, c2 averaged over blocks of frames, at most
+``preview_size`` blocks a side, with the frame edges of the blocks.
 """
 
 import logging
@@ -32,12 +37,11 @@ import torch
 from .. import __version__
 from .base import FrameCorrelator
 from .storage import (
-    BITSHUFFLE,
     CHUNK_ROWS,
-    ZSTD,
     ZSTD_SHUFFLE,
     RowBlocks,
     Stored,
+    filter_of,
     integer_dtype,
     narrow_integers,
     stored_bytes,
@@ -64,10 +68,17 @@ RAW_SAMPLE_ELEMENTS = 2**20
 # the counts go to the host this many bytes of int32 at a time
 RAW_BLOCK_BYTES = 2**28
 
-SCHEMA_VERSION = {"full": 1, "auto": 2}
 FORM_C2, FORM_RAW_DENSE, FORM_RAW_SPARSE = "c2", "raw_dense", "raw_sparse"
-# the columns of candidate_bytes
-CANDIDATES = (FORM_C2, FORM_RAW_DENSE, FORM_RAW_DENSE + "_bitshuffle", FORM_RAW_SPARSE)
+UPPER_TRIANGLE, UPPER_TRIANGLE_BFLOAT16 = "upper-triangle", "upper-triangle-bfloat16"
+SPARSE, DENSE, AUTO = "sparse", "dense", "auto"
+# the schema version of the two-time results of every storage
+SCHEMA_VERSION = {UPPER_TRIANGLE: 1, UPPER_TRIANGLE_BFLOAT16: 2, SPARSE: 2, DENSE: 2, AUTO: 2}
+# the form every bin has with a storage that names one
+FORCED_FORM = {SPARSE: FORM_RAW_SPARSE, DENSE: FORM_RAW_DENSE}
+# the forms "auto" chooses from, all exact: the columns of candidate_bytes
+CANDIDATES = (FORM_C2, FORM_RAW_DENSE, FORM_RAW_SPARSE)
+# the significant bits of bfloat16
+BFLOAT16_BITS = 8
 
 
 def cache_dtype(frame_dtype):
@@ -138,13 +149,13 @@ class TwotimeCorrelator(FrameCorrelator):
         dtype=None,
         frame_idx=None,
         scattering=True,
-        storage="full",
+        storage=UPPER_TRIANGLE,
         full_frames=FULL_FRAMES,
         preview_size=PREVIEW_SIZE,
     ) -> None:
         super().__init__(det_size, frame_num, device, mask_crop, scattering)
         if storage not in SCHEMA_VERSION:
-            raise ValueError(f"storage must be one of {sorted(SCHEMA_VERSION)}, got {storage!r}")
+            raise ValueError(f"storage must be one of {list(SCHEMA_VERSION)}, got {storage!r}")
         # what of c2 goes to the file, see the module
         self.storage = storage
         self.full_frames = int(full_frames)
@@ -252,7 +263,7 @@ class TwotimeCorrelator(FrameCorrelator):
             device=device,
             frame_idx=plan["frame_idx"],
             scattering=kwargs.get("scattering", True),
-            storage=kwargs.get("c2_storage", "full"),
+            storage=kwargs.get("c2_storage", UPPER_TRIANGLE),
             full_frames=kwargs.get("c2_full_frames", FULL_FRAMES),
         )
 
@@ -296,6 +307,12 @@ class TwotimeCorrelator(FrameCorrelator):
             if self.cache_ptr == 0:
                 self.prepare_cache(x.dtype)
                 self.frames_integer = not x.dtype.is_floating_point
+                if self.storage in FORCED_FORM and not self.frames_integer:
+                    raise ValueError(
+                        f"storage {self.storage!r} stores the photon counts, and averaged "
+                        f"frames ({x.dtype}) are not counts: use {UPPER_TRIANGLE!r}, "
+                        f"{UPPER_TRIANGLE_BFLOAT16!r} or {AUTO!r}"
+                    )
             sz = x.shape[0]
             self.cache[self.cache_ptr : self.cache_ptr + sz] = x
             self.cache_ptr += sz
@@ -483,13 +500,13 @@ class TwotimeCorrelator(FrameCorrelator):
         for block, sl in zip(rows, samples):
             # the file has zeros below the diagonal
             block[columns[None, :] < torch.arange(sl.start, sl.stop, device=dev)[:, None]] = 0
-            size += stored_bytes({"c2": (block.cpu().numpy(), ZSTD)})
+            size += stored_bytes({"c2": (block.cpu().numpy(), ZSTD_SHUFFLE)})
         return size * N / sum(sl.stop - sl.start for sl in samples)
 
     def raw_bytes(self, n, samples, dtype):
-        """the bytes the counts of dq bin n take in the file as a dense array,
-        with either filter, and as CSR, from the frames of the samples; and
-        the share of nonzero entries and the mean count of the samples"""
+        """the bytes the counts of dq bin n take in the file as a dense array
+        and as CSR, from the frames of the samples; and the share of nonzero
+        entries and the mean count of the samples"""
         npix = self.dq_slc[n].stop - self.dq_slc[n].start
         size = dict.fromkeys(CANDIDATES[1:], 0)
         nonzero = photons = sampled = 0
@@ -499,10 +516,9 @@ class TwotimeCorrelator(FrameCorrelator):
             where = torch.nonzero(block)
             frame, column = where[:, 0].cpu().numpy(), where[:, 1].cpu().numpy()
             dense = block.cpu().numpy().astype(dtype)
-            size[CANDIDATES[1]] += stored_bytes({"dense": (dense, ZSTD)})
-            size[CANDIDATES[2]] += stored_bytes({"dense": (dense, BITSHUFFLE)})
+            size[FORM_RAW_DENSE] += stored_bytes({"dense": (dense, filter_of(dtype))})
             indptr = np.cumsum(np.bincount(frame, minlength=dense.shape[0]))
-            size[CANDIDATES[3]] += stored_bytes({
+            size[FORM_RAW_SPARSE] += stored_bytes({
                 "indptr": (narrow_integers(indptr), ZSTD_SHUFFLE),
                 "indices": (column.astype(integer_dtype(npix)), ZSTD_SHUFFLE),
                 "data": (dense[frame, column], ZSTD_SHUFFLE),
@@ -513,12 +529,18 @@ class TwotimeCorrelator(FrameCorrelator):
         scale = self.frame_num / sampled
         return {k: v * scale for k, v in size.items()}, nonzero / (sampled * npix), photons / (sampled * npix)
 
+    def counts_dtype(self, n):
+        """the narrowest integers that hold the counts of dq bin n, and the
+        largest count"""
+        column = self.cache[:, self.dq_slc[n]]
+        low, high = int(column.min()), int(column.max())
+        return integer_dtype(high, low), high
+
     def choose_form(self, n, scale):
         """
         The form dq bin n takes the fewest bytes in, of those that hold it
-        exactly: (form, filter of a dense array, dtype of the counts). The
-        sizes of the candidates and what was measured of the bin are kept for
-        the file.
+        exactly: (form, dtype of the counts). The sizes of the candidates and
+        what was measured of the bin are kept for the file.
         """
         N = self.frame_num
         samples = self.sample_frames()
@@ -528,9 +550,7 @@ class TwotimeCorrelator(FrameCorrelator):
         if N <= GRAM_FRAMES:
             sizes[FORM_C2] = self.triangle_bytes(n, scale, samples)
         if self.frames_integer:
-            column = self.cache[:, self.dq_slc[n]]
-            low, high = int(column.min()), int(column.max())
-            dtype = integer_dtype(high, low)
+            dtype, high = self.counts_dtype(n)
             raw, nonzero, mean = self.raw_bytes(n, samples, dtype)
             sizes.update(raw)
             features = [nonzero, mean, high]
@@ -542,9 +562,7 @@ class TwotimeCorrelator(FrameCorrelator):
         best = min((k for k in CANDIDATES if not np.isnan(sizes[k])), key=sizes.get)
         self.candidate_bytes.append([sizes[k] for k in CANDIDATES])
         self.bin_features.append(features)
-        if best.startswith(FORM_RAW_DENSE):
-            return FORM_RAW_DENSE, BITSHUFFLE if best.endswith("bitshuffle") else ZSTD, dtype
-        return best, None, dtype
+        return best, dtype
 
     def smooth_groups(self, n):
         """for every pixel of dq bin n, the pixels it is smoothed with: 0 for
@@ -568,7 +586,7 @@ class TwotimeCorrelator(FrameCorrelator):
             pixels = torch.as_tensor(self.mask_crop, device=self.device)[pixels]
         return pixels.cpu().numpy()
 
-    def raw_payload(self, n, number, form, dense_filter, dtype):
+    def raw_payload(self, n, number, form, dtype):
         """the counts of dq bin n as they go to the file under bins/<number>/:
         a dense array a block of frames at a time, or CSR by frame; with the
         smoothing group and the detector pixel of every column"""
@@ -581,7 +599,7 @@ class TwotimeCorrelator(FrameCorrelator):
         parts = {}
         if form == FORM_RAW_DENSE:
             dense = (self.counts_block(sl, n).cpu().numpy().astype(dtype) for sl in blocks)
-            parts[prefix + "dense"] = RowBlocks((N, npix), dtype, dense, dense_filter)
+            parts[prefix + "dense"] = RowBlocks((N, npix), dtype, dense, filter_of(dtype))
         else:
             indptr = np.zeros(N + 1, dtype=np.int64)
             indices, data = [], []
@@ -647,8 +665,8 @@ class TwotimeCorrelator(FrameCorrelator):
         """
         One dict per dynamic q bin with what goes to the file for it,
         computed when it is asked for, then one with g2 of the bins, the bins
-        processed, the schema version and, with storage "auto", how every bin
-        is stored.
+        processed, the schema version and, from version 2, how every bin is
+        stored.
         """
         yield from self.calc_normal_twotime(**kwargs)
 
@@ -663,16 +681,17 @@ class TwotimeCorrelator(FrameCorrelator):
                 "boost_corr_version": __version__,
             },
         }
-        if self.storage == "auto":
+        if SCHEMA_VERSION[self.storage] >= 2:
             results["c2_stored_form"] = np.array(self.stored_form, dtype="S")
+            if any(form != FORM_C2 for form in self.stored_form):
+                results["c2_preview_frame_edges"] = self.preview_edges
+        if self.storage == AUTO:
             results["c2_candidate_forms"] = np.array(CANDIDATES, dtype="S")
             results["c2_candidate_bytes"] = np.array(self.candidate_bytes, dtype=np.float64)
             features = np.array(self.bin_features, dtype=np.float64).reshape(-1, 3)
             results["c2_nonzero_fraction"] = features[:, 0]
             results["c2_mean_count"] = features[:, 1]
             results["c2_max_count"] = features[:, 2]
-            if any(form != FORM_C2 for form in self.stored_form):
-                results["c2_preview_frame_edges"] = self.preview_edges
 
         for k, v in results.items():
             if isinstance(v, torch.Tensor):
@@ -688,34 +707,44 @@ class TwotimeCorrelator(FrameCorrelator):
         """
         N = self.frame_num
         partial_len = N // num_partials
-        auto = self.storage == "auto"
+        storage = self.storage
 
         for n, _ in enumerate(self.dq_idx):
             number = f"{self.c2_idx:05d}"
-            form, dense_filter, dtype, scale = FORM_C2, None, None, None
-            if auto and N > self.full_frames:
-                scale = self.bin_scale(n)
-                form, dense_filter, dtype = self.choose_form(n, scale)
-            elif auto:
+            form, dtype = FORM_C2, None
+            if storage == AUTO and N > self.full_frames:
+                form, dtype = self.choose_form(n, self.bin_scale(n))
+            elif storage == AUTO:
                 self.candidate_bytes.append([np.nan] * len(CANDIDATES))
                 self.bin_features.append([np.nan] * 3)
+            elif storage in FORCED_FORM:
+                form, dtype = FORCED_FORM[storage], self.counts_dtype(n)[0]
             self.stored_form.append(form)
 
             if form == FORM_C2:
                 c2 = self.correlate_bin(n)
+                # g2 from c2 as it was computed, whatever is stored of it
                 g2full = diagonal_means(c2)
                 g2partial = torch.stack([
                     diagonal_means(c2[sl, sl])
                     for sl in (slice(k * partial_len, (k + 1) * partial_len) for k in range(num_partials))
                 ])
-                triangle = torch.triu(c2).cpu().numpy()
+                # the file has zeros below the diagonal
+                c2.triu_()
+                attrs = None
+                if storage == UPPER_TRIANGLE_BFLOAT16:
+                    c2 = c2.to(torch.bfloat16).to(torch.float32)
+                    attrs = {"significant_bits": BFLOAT16_BITS}
+                triangle = c2.cpu().numpy()
                 del c2
-                parts = {f"correlation_map/c2_{number}": Stored(triangle, ZSTD) if auto else triangle}
+                if storage != UPPER_TRIANGLE:
+                    triangle = Stored(triangle, ZSTD_SHUFFLE, attrs)
+                parts = {f"correlation_map/c2_{number}": triangle}
             else:
-                g2full, g2partial, preview = self.correlate_bin_streamed(n, scale, num_partials)
-                parts = self.raw_payload(n, number, form, dense_filter, dtype)
+                g2full, g2partial, preview = self.correlate_bin_streamed(n, self.bin_scale(n), num_partials)
+                parts = self.raw_payload(n, number, form, dtype)
                 # the upper triangle, as c2 is stored
-                parts[f"preview/c2_{number}"] = Stored(torch.triu(preview).cpu().numpy(), ZSTD)
+                parts[f"preview/c2_{number}"] = Stored(torch.triu(preview).cpu().numpy(), ZSTD_SHUFFLE)
 
             self.g2full.append(g2full)
             self.g2partial.append(g2partial)

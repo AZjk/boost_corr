@@ -467,7 +467,7 @@ def solve_correlation(
     # twotime-specific
     dq_selection: Optional[Union[str, Path]] = None,
     smooth: str = "sqmap",
-    c2_storage: str = "full",
+    c2_storage: str = "upper-triangle",
     c2_full_frames: int = 2048,
     **kwargs: Any,
 ) -> None:

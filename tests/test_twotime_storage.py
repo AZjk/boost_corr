@@ -5,6 +5,8 @@ its photon counts, with a preview. Whatever the form, the reader gives the c2
 back that the correlator formed."""
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -28,6 +30,7 @@ from boost_corr.xpcs_aps_8idi.hdf_reader import put_results_in_hdf5
 
 DEVICES = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
 ZSTD_ID, BITSHUFFLE_ID = "32015", "32008"
+BFLOAT16 = "upper-triangle-bfloat16"
 
 
 def naive_diagonal_means(c2):
@@ -102,21 +105,25 @@ class TestStorage(unittest.TestCase):
         data = rng.poisson(0.2, (1000, 300)).astype(np.uint8)
         fname = os.path.join(self.tmpdir, "s.h5")
         with h5py.File(fname, "w") as f:
-            for name in ("zstd", "bitshuffle", "zstd_shuffle"):
+            for name in ("zstd", "zstd_shuffle"):
                 Stored(data, name).write(f, name)
+            Stored(data, "zstd", attrs={"significant_bits": 8}).write(f, "attrs")
+            with self.assertRaisesRegex(ValueError, "unknown filter"):
+                Stored(data, "bitshuffle").write(f, "bitshuffle")
             blocks = (data[a:a + 256] for a in range(0, 1000, 256))
             RowBlocks(data.shape, data.dtype, blocks, "zstd").write(f, "rows")
             Stored(np.zeros(0, dtype=np.uint8)).write(f, "empty")
             with self.assertRaisesRegex(ValueError, "rows were written"):
                 RowBlocks(data.shape, data.dtype, iter([data[:10]]), "zstd").write(f, "short")
         with h5py.File(fname, "r") as f:
-            for name in ("zstd", "bitshuffle", "zstd_shuffle", "rows"):
+            for name in ("zstd", "zstd_shuffle", "rows"):
                 np.testing.assert_array_equal(f[name][()], data)
                 self.assertEqual(f[name].chunks, (256, 300))
                 self.assertLess(f[name].id.get_storage_size(), data.nbytes / 2)
             self.assertIn(ZSTD_ID, f["zstd"]._filters)
-            self.assertIn(BITSHUFFLE_ID, f["bitshuffle"]._filters)
             self.assertTrue(f["zstd_shuffle"].shuffle)
+            self.assertEqual(dict(f["attrs"].attrs), {"significant_bits": 8})
+            self.assertEqual(dict(f["zstd"].attrs), {})
             self.assertEqual(f["empty"].shape, (0,))
             size = f["zstd"].id.get_storage_size()
         # the size from memory is the size in the file
@@ -186,7 +193,7 @@ class TwotimeStorageCase(unittest.TestCase):
 
 
 class TestForms(TwotimeStorageCase):
-    def test_full_is_version_1(self):
+    def test_upper_triangle_is_version_1(self):
         _, fname = self.correlate()
         with h5py.File(fname, "r") as f:
             self.assertEqual(reader.schema_version(f), 1)
@@ -215,6 +222,8 @@ class TestForms(TwotimeStorageCase):
                     self.assertTrue(np.all(np.isnan(group["candidate_bytes"][()])))
                     c2 = group["correlation_map/c2_00002"]
                     self.assertIn(ZSTD_ID, c2._filters)
+                    self.assertTrue(c2.shuffle)
+                    self.assertNotIn("significant_bits", c2.attrs)
                     self.assertEqual((c2.dtype, c2.chunks), (np.float32, (256, self.FRAME_NUM)))
                     for (number, _), ref in zip(reader.bins_of(f), self.reference()):
                         np.testing.assert_allclose(reader.c2_of(f, number), ref, rtol=1e-5, atol=1e-4)
@@ -233,15 +242,20 @@ class TestForms(TwotimeStorageCase):
             self.assertEqual(reader.schema_version(f), 2)
             self.assertEqual(reader.forms_of(f), self.FORMS)
             self.assertEqual([v.decode() for v in group["candidate_forms"][()]],
-                             ["c2", "raw_dense", "raw_dense_bitshuffle", "raw_sparse"])
+                             ["c2", "raw_dense", "raw_sparse"])
 
             # the choice is the smallest estimate, and the estimate is close
             sizes = group["candidate_bytes"][()]
-            self.assertEqual(sizes.shape, (3, 4))
+            self.assertEqual(sizes.shape, (3, 3))
             self.assertFalse(np.any(np.isnan(sizes)))
             for row, form in zip(sizes, self.FORMS):
-                best = ["c2", "raw_dense", "raw_dense", "raw_sparse"][int(np.argmin(row))]
+                best = ["c2", "raw_dense", "raw_sparse"][int(np.argmin(row))]
                 self.assertEqual(best, form)
+            # zstd alone: a reader needs no other filter
+            for name in ("bins/00001/dense", "bins/00003/data", "correlation_map/c2_00002",
+                         "preview/c2_00001"):
+                self.assertEqual(list(group[name]._filters),
+                                 [ZSTD_ID] if name.endswith("dense") else ["shuffle", ZSTD_ID], name)
             written = {
                 "00001": group["bins/00001/dense"].id.get_storage_size(),
                 "00002": group["correlation_map/c2_00002"].id.get_storage_size(),
@@ -320,6 +334,108 @@ class TestForms(TwotimeStorageCase):
                 out[a, a] = out[a, a - 1 if a > 0 else 1]
         return out
 
+    def test_sparse_and_dense_store_every_bin_by_its_counts(self):
+        # whatever the bin is like and however short the run: no c2 in the
+        # file, and c2 back from the counts
+        for storage, form in (("sparse", "raw_sparse"), ("dense", "raw_dense")):
+            for device in DEVICES:
+                with self.subTest(storage=storage, device=device):
+                    tt, fname = self.correlate(storage=storage, preview_size=64, device=device)
+                    self.assertLess(self.FRAME_NUM, tt.full_frames)
+                    with h5py.File(fname, "r") as f:
+                        group = f["/xpcs/twotime"]
+                        self.assertEqual(reader.schema_version(f), 2)
+                        self.assertEqual(reader.forms_of(f), [form] * 3)
+                        self.assertNotIn("correlation_map", group)
+                        # nothing was sized: there was no choice to make
+                        self.assertNotIn("candidate_bytes", group)
+                        self.assertNotIn("nonzero_fraction", group)
+                        edges = reader.frame_edges_of(f)
+                        self.assertEqual(len(edges) - 1, 60)
+                        for (number, _), dq, ref in zip(reader.bins_of(f), self.qinfo["dq_slc"],
+                                                        self.reference()):
+                            names = sorted(group[f"bins/{number}"])
+                            self.assertEqual(names, {
+                                "raw_sparse": ["data", "indices", "indptr", "pixel", "smooth_group"],
+                                "raw_dense": ["dense", "pixel", "smooth_group"]}[form])
+                            np.testing.assert_array_equal(reader.counts_of(f, number), self.counts[:, dq])
+                            np.testing.assert_allclose(reader.c2_of(f, number), ref, rtol=1e-5, atol=1e-4)
+                            n = int(number) - 1
+                            np.testing.assert_allclose(group["normalized_g2"][:, n],
+                                                       naive_diagonal_means(ref), rtol=1e-4)
+                            preview, _ = reader.preview_of(f, number)
+                            np.testing.assert_allclose(preview, self.block_average(ref, edges), atol=2e-4)
+
+    def test_counts_wider_than_a_byte(self):
+        # uint16 counts: the dense array and the data of the CSR are shuffled
+        counts = self.counts.copy()
+        counts[3, 5] = 300
+        for storage, name in (("dense", "dense"), ("sparse", "data")):
+            with self.subTest(storage=storage):
+                _, fname = self.correlate(counts=counts, dtype=torch.int16, storage=storage)
+                with h5py.File(fname, "r") as f:
+                    stored = f[f"/xpcs/twotime/bins/00001/{name}"]
+                    self.assertEqual(stored.dtype, np.uint16)
+                    self.assertEqual(list(stored._filters), ["shuffle", ZSTD_ID])
+                    # the other bins keep their bytes
+                    self.assertEqual(f[f"/xpcs/twotime/bins/00002/{name}"].dtype, np.uint8)
+                    np.testing.assert_array_equal(reader.counts_of(f, "00001"), counts[:, :40])
+
+    def test_counts_storage_refuses_averaged_frames(self):
+        counts = self.counts.reshape(-1, 2, self.counts.shape[1]).mean(axis=1)
+        for storage in ("sparse", "dense"):
+            with self.subTest(storage=storage):
+                with self.assertRaisesRegex(ValueError, "averaged frames .* are not counts"):
+                    self.correlate(counts=counts, dtype=torch.float32, storage=storage)
+
+    def test_bfloat16_triangle(self):
+        # c2 rounded to bfloat16 in a float32 dataset: the two low bytes of
+        # every value are zero, which is what makes it small
+        _, exact_fname = self.correlate(name="exact.h5")
+        _, auto_fname = self.correlate(storage="auto", name="auto.h5")
+        for device in DEVICES:
+            with self.subTest(device=device):
+                _, fname = self.correlate(storage=BFLOAT16, device=device)
+                with h5py.File(fname, "r") as f, h5py.File(exact_fname, "r") as exact, \
+                        h5py.File(auto_fname, "r") as auto:
+                    group = f["/xpcs/twotime"]
+                    self.assertEqual(reader.schema_version(f), 2)
+                    self.assertEqual(reader.forms_of(f), ["c2"] * 3)
+                    self.assertEqual(sorted(group), ["correlation_map", "normalized_g2",
+                                                     "normalized_g2_segments", "processed_bins",
+                                                     "stored_form"])
+                    for number, _ in reader.bins_of(f):
+                        key = f"correlation_map/c2_{number}"
+                        stored = group[key]
+                        self.assertEqual(stored.dtype, np.float32)
+                        self.assertEqual(stored.attrs["significant_bits"], 8)
+                        self.assertEqual(list(stored._filters), ["shuffle", ZSTD_ID])
+                        values = stored[()]
+                        self.assertFalse(np.any(values.view(np.uint32) & 0xFFFF))
+                        self.assertFalse(np.any(np.tril(values, -1)))
+                        ref = exact[f"/xpcs/twotime/{key}"][()]
+                        # a frame without a photon has zeros, which stay zeros
+                        np.testing.assert_array_equal(values == 0, ref == 0)
+                        upper = ref > 0
+                        # half a unit in the eighth bit, and not more
+                        error = np.abs(values[upper] - ref[upper]) / ref[upper]
+                        self.assertLessEqual(error.max(), 2.0**-8)
+                        self.assertGreater(error.max(), 2.0**-11)
+                        if device == "cpu":
+                            rounded = torch.from_numpy(ref).to(torch.bfloat16).to(torch.float32)
+                            np.testing.assert_array_equal(values, rounded.numpy())
+                        # about half of the exact triangle with the same filter
+                        # for a bin as noisy as these, less for a smoother one
+                        self.assertLess(stored.id.get_storage_size(),
+                                        0.6 * auto[f"/xpcs/twotime/{key}"].id.get_storage_size())
+                        # the reader mirrors it like any triangle
+                        np.testing.assert_array_equal(reader.c2_of(f, number),
+                                                      reader.mirrored(values))
+                    # g2 is of c2 before it was rounded
+                    for key in ("normalized_g2", "normalized_g2_segments"):
+                        np.testing.assert_allclose(group[key][()], exact[f"/xpcs/twotime/{key}"][()],
+                                                   rtol=1e-6)
+
     def test_smoothing_modes_and_chunks(self):
         # the pixels and the rows in pieces, as for a bin too large for one
         for smooth in ("dqmap", None):
@@ -389,6 +505,26 @@ class TestForms(TwotimeStorageCase):
     def test_unknown_storage(self):
         with self.assertRaisesRegex(ValueError, "storage must be"):
             TwotimeCorrelator(self.qinfo, 16, det_size=(1, sum(self.SIZES)), storage="best")
+
+
+class TestFiltersUnderPluginPath(unittest.TestCase):
+    def test_the_filters_write_where_hdf5_loads_the_plugins_itself(self):
+        # the launchers set HDF5_PLUGIN_PATH to the plugins of hdf5plugin.
+        # hdf5plugin then registers nothing on import, and HDF5 loads the
+        # filters from the path (a bitshuffle loaded so cannot write)
+        import hdf5plugin
+
+        code = (
+            "import numpy as np\n"
+            "from boost_corr.correlator.storage import ZSTD, ZSTD_SHUFFLE, stored_bytes\n"
+            "a = np.arange(300 * 50, dtype=np.uint16).reshape(300, 50) % 7\n"
+            "print([stored_bytes({'d': (a, f)}) for f in (ZSTD, ZSTD_SHUFFLE)])\n"
+        )
+        env = dict(os.environ, HDF5_PLUGIN_PATH=hdf5plugin.PLUGIN_PATH)
+        run = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        sizes = eval(run.stdout.strip().splitlines()[-1])
+        self.assertTrue(all(0 < size < 300 * 50 * 2 for size in sizes), sizes)
 
 
 class TestReader(TwotimeStorageCase):

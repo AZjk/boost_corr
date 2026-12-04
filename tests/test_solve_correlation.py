@@ -310,6 +310,32 @@ class TestSolveCorrelation(unittest.TestCase):
             self.assertNotIn("bins", f["/xpcs/twotime"])
             self.assertNotIn("preview", f["/xpcs/twotime"])
 
+    def test_every_storage_from_the_files(self):
+        # the storages that name a form, from the raw file to the result file
+        kwargs = dict(crop_ratio_threshold=1.0)
+        (full,) = self.solve_files("Twotime", **kwargs)
+        for storage, form in (("sparse", "raw_sparse"), ("dense", "raw_dense")):
+            with self.subTest(storage=storage):
+                (fname,) = self.solve_files("Twotime", c2_storage=storage, **kwargs)
+                self.check_stored(fname, full, forms=[form] * 3)
+                with h5py.File(fname, "r") as f:
+                    self.assertEqual(f["/xpcs/twotime/config/c2_storage"][()].decode(), storage)
+        (fname,) = self.solve_files("Twotime", c2_storage="upper-triangle-bfloat16", **kwargs)
+        with h5py.File(fname, "r") as f, h5py.File(full, "r") as exact:
+            self.assertEqual(twotime_result.schema_version(f), 2)
+            self.assertEqual(twotime_result.forms_of(f), ["c2"] * 3)
+            for number, _ in twotime_result.bins_of(f):
+                key = f"/xpcs/twotime/correlation_map/c2_{number}"
+                self.assertEqual(f[key].attrs["significant_bits"], 8)
+                np.testing.assert_allclose(f[key][()], exact[key][()], rtol=2.0**-8)
+                self.assertFalse(np.array_equal(f[key][()], exact[key][()]))
+            np.testing.assert_allclose(f["/xpcs/twotime/normalized_g2"][()],
+                                       exact["/xpcs/twotime/normalized_g2"][()], rtol=1e-6)
+        # the name before the storages were told apart
+        with self.assertRaises(Exception) as caught:
+            self.solve_files("Twotime", c2_storage="full", **kwargs)
+        self.assertIn("storage must be one of", str(caught.exception.__cause__))
+
     def test_auto_storage_with_both_and_segments(self):
         kwargs = dict(crop_ratio_threshold=1.0, c2_storage="auto", c2_full_frames=32)
         (both,) = self.solve("Both", **kwargs)

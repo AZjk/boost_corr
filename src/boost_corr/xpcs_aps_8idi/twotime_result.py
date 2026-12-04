@@ -9,13 +9,18 @@ Version 1
     the order of ``processed_bins``. lzf, one chunk.
 
 Version 2
-    Compressed with zstd from hdf5plugin (``import hdf5plugin`` before the
-    file is opened, as this module does), in chunks of 256 rows. Every
-    processed bin is in the form ``stored_form`` names for it:
+    Compressed with zstd from hdf5plugin, in chunks of 256 rows. This module
+    registers the filters of hdf5plugin when it is imported. Elsewhere
+    ``import hdf5plugin`` before the file is opened, and where
+    HDF5_PLUGIN_PATH names other plugins,
+    ``hdf5plugin.register("zstd", force=True)``. Every processed bin is in
+    the form ``stored_form`` names for it:
 
     ``c2``
-        ``correlation_map/c2_NNNNN`` as in version 1. Every bin of a run of up
-        to 2048 frames is in this form.
+        ``correlation_map/c2_NNNNN`` as in version 1. With the attribute
+        ``significant_bits`` (8: ``--c2-storage upper-triangle-bfloat16``) its
+        values were rounded to that many significant bits; without it they
+        are as they were computed.
     ``raw_dense``
         ``bins/NNNNN/dense``, (frames, pixels): the photon counts of the bin,
         in the narrowest integers that hold them.
@@ -53,8 +58,12 @@ Version 2
                 preview, edges = preview_of(f, number)
 """
 
-import hdf5plugin  # noqa: F401  (registers the zstd filters)
 import numpy as np
+
+from boost_corr.correlator.storage import own_filters
+
+# the zstd and bitshuffle filters of hdf5plugin, whatever HDF5_PLUGIN_PATH names
+own_filters()
 
 TWOTIME = "/xpcs/twotime"
 # the versions this module reads

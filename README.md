@@ -158,15 +158,22 @@ boost_corr -t Twotime -i -1 \
   -v
 ```
 
-The two-time map of a bin has frames x frames elements. By default its upper
-triangle is stored for every bin. With `--c2-storage auto` a run of more than
-2048 frames (`--c2-full-frames`) stores every bin in the smallest of three
-exact forms, chosen by compressing a few samples of it: the triangle, the
-photon counts of the bin as a dense array, or the same counts as CSR. A bin
-stored by its counts also gets a preview, the map averaged over blocks of
-frames (at most 1024 a side) with the frame edges of the blocks. These files
-are compressed with zstd and carry `schema_version` 2 on `/xpcs/twotime`
-(1, or no attribute: triangles only); `boost_corr.xpcs_aps_8idi.twotime_result`
+The two-time map of a bin has frames x frames elements. `--c2-storage` says
+what is stored of it:
+
+| `--c2-storage` | Stored for every bin | Exact |
+|---|---|---|
+| `upper-triangle` (default) | the upper triangle of the map, float32 | yes |
+| `upper-triangle-bfloat16` | the triangle rounded to 8 significant bits (0.4% at most), a quarter of the size or less | no |
+| `sparse` | the photon counts of the bin as CSR | yes |
+| `dense` | the photon counts of the bin as an array | yes |
+| `auto` | the triangle for a run of up to 2048 frames (`--c2-full-frames`); for a longer run the smallest of triangle, `sparse` and `dense`, chosen bin by bin by compressing a few samples | yes |
+
+The two-time g2 is always computed from the exact map. A bin stored by its
+counts also gets a preview, the map averaged over blocks of frames (at most
+1024 a side) with the frame edges of the blocks. All but `upper-triangle` are
+compressed with zstd and carry `schema_version` 2 on `/xpcs/twotime` (1, or no
+attribute: float32 triangles only); `boost_corr.xpcs_aps_8idi.twotime_result`
 describes the layout and reads every form back:
 
 ```python
@@ -245,11 +252,12 @@ Options:
                         -e/--end-frame, -a/--avg-frame, -f/--stride-frame), which the event path
                         does not apply.
   -d, --dq-selection    DQ selection (e.g., "1,2,5-7" or "all") [default: all]
-  --c2-storage          What Twotime stores of c2: full (the upper triangle of every
-                        bin) or auto (schema version 2: the smallest exact form of
-                        every bin of a long run, with a preview) [default: full]
+  --c2-storage          What Twotime stores of c2 of every bin: upper-triangle,
+                        upper-triangle-bfloat16 (rounded to 8 significant bits),
+                        sparse or dense (its photon counts, with a preview), or
+                        auto (the smallest exact form) [default: upper-triangle]
   --c2-full-frames      With --c2-storage auto, a run of up to this many frames
-                        stores c2 in full [default: 2048]
+                        stores the upper triangle [default: 2048]
   -v, --verbose         Enable verbose output
   -G, --save-G2         Save G2, IP, and IF to file
   -n, --dry-run         Show arguments without executing

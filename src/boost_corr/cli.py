@@ -86,7 +86,7 @@ default_config = {
     "type": "Multitau",  # "Multitau", "Twotime", or "Both"
     "normalize_frame": True,
     "dq_selection": "all",
-    "c2_storage": "full",
+    "c2_storage": "upper-triangle",
     "c2_full_frames": 2048,
     "verbose": False,
     "dry_run": False,  # Changed from "dryrun"
@@ -333,13 +333,18 @@ parser.add_argument(
 parser.add_argument(
     "--c2-storage",
     type=str,
-    choices=["full", "auto"],
+    choices=["upper-triangle", "upper-triangle-bfloat16", "sparse", "dense", "auto"],
     default=default_config["c2_storage"],
-    help="What Twotime stores of c2. 'full': the upper triangle of every bin. "
-    "'auto' (schema version 2, zstd): the triangle for a run of up to "
-    "--c2-full-frames frames; for a longer one every bin in the smallest of "
-    "the triangle and its photon counts (dense or sparse), with a preview "
-    "of c2 beside the counts. [default: %(default)s]",
+    help="What Twotime stores of c2 of every bin. "
+    "'upper-triangle': its upper triangle, float32. "
+    "'upper-triangle-bfloat16': the triangle rounded to 8 significant bits, "
+    "a quarter of the size or less; the only choice that is not exact. "
+    "'sparse': the photon counts of the bin as CSR, with a preview of c2. "
+    "'dense': the photon counts as an array, with a preview of c2. "
+    "'auto': the triangle for a run of up to --c2-full-frames frames, else "
+    "the smallest of the triangle, sparse and dense for every bin. "
+    "All but 'upper-triangle' write schema version 2, compressed with zstd. "
+    "[default: %(default)s]",
 )
 
 parser.add_argument(
@@ -347,7 +352,7 @@ parser.add_argument(
     type=int,
     default=default_config["c2_full_frames"],
     help="With --c2-storage auto, a run of up to this many frames stores "
-    "c2 in full. [default: %(default)s]",
+    "the upper triangle of every bin. [default: %(default)s]",
 )
 
 parser.add_argument(
