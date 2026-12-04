@@ -18,6 +18,7 @@ import hdf5plugin
 import numpy as np
 
 from boost_corr.correlator import TwotimeCorrelator
+from boost_corr.xpcs_aps_8idi import twotime_result
 from boost_corr.xpcs_aps_8idi.correlation import common, solve_correlation
 from boost_corr.xpcs_aps_8idi.xpcs_qpartitionmap import XpcsQPartitionMap
 
@@ -120,6 +121,7 @@ class TestSolveCorrelation(unittest.TestCase):
             f["/qmap/static_roi_map"] = cls.sqmap
             f["/qmap/mask"] = cls.mask
         cls.cache = {}
+        cls.files = {}
 
     @classmethod
     def tearDownClass(cls):
@@ -136,7 +138,14 @@ class TestSolveCorrelation(unittest.TestCase):
                 **kwargs)
             files = sorted(glob.glob(os.path.join(output, "*.hdf")))
             self.cache[repr(key)] = [read_result(f) for f in files]
+            self.files[repr(key)] = files
         return self.cache[repr(key)]
+
+    def solve_files(self, analysis_type, **kwargs):
+        """the result files of a run"""
+        self.solve(analysis_type, **kwargs)
+        key = (analysis_type,) + tuple(sorted(kwargs.items(), key=repr))
+        return self.files[repr(key)]
 
     def check_twotime(self, res, bins, frames=None):
         frames = self.frames if frames is None else frames
@@ -235,6 +244,85 @@ class TestSolveCorrelation(unittest.TestCase):
             self.check_both(both[n], multitau[n], twotime[n])
             self.check_twotime(both[n], [1, 2, 3],
                                frames=self.frames[n * half : (n + 1) * half])
+
+    def check_stored(self, fname, full_fname, forms=None, begin=0):
+        """the two-time results of a file against those of a run that stored
+        every c2 in full; begin: the first frame of the run"""
+        with h5py.File(fname, "r") as f, h5py.File(full_fname, "r") as full:
+            self.assertEqual(twotime_result.schema_version(f), 2)
+            self.assertEqual(twotime_result.schema_version(full), 1)
+            self.assertEqual(twotime_result.bins_of(f), twotime_result.bins_of(full))
+            stored = twotime_result.forms_of(f)
+            if forms is not None:
+                self.assertEqual(stored, forms)
+            self.assertTrue(set(stored) <= {"c2", "raw_dense", "raw_sparse"})
+            for key in ("normalized_g2", "normalized_g2_segments"):
+                np.testing.assert_allclose(f[f"/xpcs/twotime/{key}"][()],
+                                           full[f"/xpcs/twotime/{key}"][()], rtol=1e-4)
+            for (number, dq), form in zip(twotime_result.bins_of(f), stored):
+                ref = twotime_result.c2_of(full, number)
+                np.testing.assert_allclose(twotime_result.c2_of(f, number), ref,
+                                           rtol=1e-5, atol=1e-4)
+                preview, edges = twotime_result.preview_of(f, number)
+                if form == "c2":
+                    self.assertIsNone(preview)
+                    continue
+                # the counts are of the pixels of the bin, off the detector
+                pixels = twotime_result.pixels_of(f, number)
+                self.assertTrue(np.all(self.dqmap.ravel()[pixels] == dq))
+                self.assertTrue(np.all(self.mask.ravel()[pixels] > 0))
+                counts = twotime_result.counts_of(f, number)
+                frames = self.frames.reshape(self.frames.shape[0], -1)
+                frames = frames[begin : begin + counts.shape[0]]
+                np.testing.assert_array_equal(counts, frames[:, pixels])
+                # the preview: c2 averaged over the blocks its edges bound
+                self.assertEqual((edges[0], edges[-1]), (0, ref.shape[0]))
+                for a in range(len(edges) - 1):
+                    for b in range(a + 1, len(edges) - 1):
+                        block = ref[edges[a]:edges[a + 1], edges[b]:edges[b + 1]]
+                        self.assertAlmostEqual(preview[a, b], block.mean(), delta=2e-4)
+                        self.assertEqual(preview[a, b], preview[b, a])
+            return stored
+
+    def test_auto_storage_of_a_long_run(self):
+        # every bin in its smallest form; c2 back from all of them
+        for kwargs in (dict(crop_ratio_threshold=1.0), dict(crop_ratio_threshold=0.0),
+                       dict(crop_ratio_threshold=1.0, dq_selection=[3, 1])):
+            with self.subTest(**kwargs):
+                (full,) = self.solve_files("Twotime", **kwargs)
+                (auto,) = self.solve_files("Twotime", c2_storage="auto", c2_full_frames=32,
+                                           **kwargs)
+                stored = self.check_stored(auto, full)
+                # the bins of these frames are small against the frames squared
+                self.assertNotIn("c2", stored)
+                with h5py.File(auto, "r") as f:
+                    config = f["/xpcs/twotime/config"]
+                    self.assertEqual(config["c2_storage"][()].decode(), "auto")
+                    self.assertEqual(config["c2_full_frames"][()], 32)
+                    self.assertLessEqual(len(twotime_result.frame_edges_of(f)) - 1, 1024)
+
+    def test_auto_storage_of_a_short_run(self):
+        # 96 frames are fewer than 2048: c2 in full, as zstd
+        (full,) = self.solve_files("Twotime", crop_ratio_threshold=1.0)
+        (auto,) = self.solve_files("Twotime", crop_ratio_threshold=1.0, c2_storage="auto")
+        self.check_stored(auto, full, forms=["c2"] * 3)
+        with h5py.File(auto, "r") as f:
+            self.assertNotIn("bins", f["/xpcs/twotime"])
+            self.assertNotIn("preview", f["/xpcs/twotime"])
+
+    def test_auto_storage_with_both_and_segments(self):
+        kwargs = dict(crop_ratio_threshold=1.0, c2_storage="auto", c2_full_frames=32)
+        (both,) = self.solve("Both", **kwargs)
+        (multitau,) = self.solve("Multitau", **kwargs)
+        (twotime,) = self.solve("Twotime", **kwargs)
+        self.check_both(both, multitau, twotime)
+        self.assertTrue(any(key.startswith("xpcs/twotime/bins/") for key in both))
+
+        full = self.solve_files("Both", crop_ratio_threshold=1.0, num_segments=2)
+        auto = self.solve_files("Both", num_segments=2, **kwargs)
+        self.assertEqual(len(auto), 2)
+        for n, (a, b) in enumerate(zip(auto, full)):
+            self.check_stored(a, b, begin=n * FRAME_NUM // 2)
 
     def test_partial_g2_of_a_reused_correlator(self):
         # the correlator of a segment is reset and used for the next one;

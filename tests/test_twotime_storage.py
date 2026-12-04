@@ -1,0 +1,417 @@
+#!/usr/bin/env python
+"""How the two-time results are stored: the schema version, c2 in full for a
+short run, and for a long one every bin in the smallest of its triangle and
+its photon counts, with a preview. Whatever the form, the reader gives the c2
+back that the correlator formed."""
+import os
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import h5py
+import numpy as np
+import torch
+
+from boost_corr.correlator import TwotimeCorrelator
+from boost_corr.correlator import twotime as twotime_module
+from boost_corr.correlator.storage import (
+    RowBlocks,
+    Stored,
+    integer_dtype,
+    narrow_integers,
+    stored_bytes,
+)
+from boost_corr.correlator.twotime import add_diagonal_sums, diagonal_means, frame_blocks
+from boost_corr.xpcs_aps_8idi import twotime_result as reader
+from boost_corr.xpcs_aps_8idi.hdf_reader import put_results_in_hdf5
+
+DEVICES = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+ZSTD_ID, BITSHUFFLE_ID = "32015", "32008"
+
+
+def naive_diagonal_means(c2):
+    return np.array([np.diagonal(c2, k).mean() for k in range(c2.shape[0])])
+
+
+def make_qinfo(sizes, sq_per_dq=2):
+    """dq bins of the sizes, one after the other, each split in sq bins"""
+    qinfo = {"dq_idx": [], "dq_slc": [], "sq_idx": [], "sq_slc": []}
+    start = 0
+    for n, size in enumerate(sizes):
+        qinfo["dq_idx"].append(n + 1)
+        qinfo["dq_slc"].append(slice(start, start + size))
+        cuts = np.linspace(start, start + size, sq_per_dq + 1).astype(int)
+        for a, b in zip(cuts[:-1], cuts[1:]):
+            qinfo["sq_idx"].append(len(qinfo["sq_idx"]) + 1)
+            qinfo["sq_slc"].append(slice(int(a), int(b)))
+        start += size
+    return qinfo
+
+
+class TestDiagonalSums(unittest.TestCase):
+    def test_means_of_the_diagonals(self):
+        rng = np.random.default_rng(0)
+        for N in (1, 2, 7, 33):
+            a = rng.random((N, N))
+            c2 = torch.tensor(a + a.T)
+            for rows in (1, 4, 1024):
+                with self.subTest(N=N, rows=rows), patch.object(twotime_module, "DIAGONAL_ROWS", rows):
+                    np.testing.assert_allclose(
+                        diagonal_means(c2).numpy(), naive_diagonal_means(c2.numpy()), rtol=1e-6)
+
+    def test_a_block_of_rows(self):
+        # rows 3 to 5 of a 9 x 9 matrix, from the diagonal on
+        c2 = torch.arange(81, dtype=torch.float64).reshape(9, 9)
+        total = torch.zeros(9, dtype=torch.float64)
+        add_diagonal_sums(total, c2[3:6, 3:])
+        expected = [sum(float(c2[r, r + k]) for r in (3, 4, 5) if r + k < 9) for k in range(9)]
+        np.testing.assert_array_equal(total.numpy(), expected)
+
+    def test_frame_blocks(self):
+        np.testing.assert_array_equal(frame_blocks(10, 1024), np.arange(11))
+        edges = frame_blocks(2049, 1024)  # blocks of three frames
+        self.assertEqual((edges[0], edges[1], edges[-1], len(edges) - 1), (0, 3, 2049, 683))
+        edges = frame_blocks(100000, 1024)
+        self.assertLessEqual(len(edges) - 1, 1024)
+        self.assertEqual(set(np.diff(edges)[:-1]), {98})
+        self.assertEqual(edges[-1], 100000)
+        # the last block has what is left
+        np.testing.assert_array_equal(frame_blocks(25, 8), [0, 4, 8, 12, 16, 20, 24, 25])
+
+
+class TestStorage(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir)
+
+    def test_narrowest_integers(self):
+        self.assertEqual(integer_dtype(255), np.uint8)
+        self.assertEqual(integer_dtype(256), np.uint16)
+        self.assertEqual(integer_dtype(70000), np.uint32)
+        self.assertEqual(integer_dtype(100, -1), np.int8)
+        self.assertEqual(narrow_integers(np.array([0, 3], dtype=np.int64)).dtype, np.uint8)
+        self.assertEqual(narrow_integers(np.array([0, 300], dtype=np.int64)).dtype, np.uint16)
+        self.assertEqual(narrow_integers(np.array([-2, 3], dtype=np.int64)).dtype, np.int8)
+        self.assertEqual(narrow_integers(np.array([0.5])).dtype, np.float64)
+
+    def test_stored_and_row_blocks(self):
+        rng = np.random.default_rng(1)
+        data = rng.poisson(0.2, (1000, 300)).astype(np.uint8)
+        fname = os.path.join(self.tmpdir, "s.h5")
+        with h5py.File(fname, "w") as f:
+            for name in ("zstd", "bitshuffle", "zstd_shuffle"):
+                Stored(data, name).write(f, name)
+            blocks = (data[a:a + 256] for a in range(0, 1000, 256))
+            RowBlocks(data.shape, data.dtype, blocks, "zstd").write(f, "rows")
+            Stored(np.zeros(0, dtype=np.uint8)).write(f, "empty")
+            with self.assertRaisesRegex(ValueError, "rows were written"):
+                RowBlocks(data.shape, data.dtype, iter([data[:10]]), "zstd").write(f, "short")
+        with h5py.File(fname, "r") as f:
+            for name in ("zstd", "bitshuffle", "zstd_shuffle", "rows"):
+                np.testing.assert_array_equal(f[name][()], data)
+                self.assertEqual(f[name].chunks, (256, 300))
+                self.assertLess(f[name].id.get_storage_size(), data.nbytes / 2)
+            self.assertIn(ZSTD_ID, f["zstd"]._filters)
+            self.assertIn(BITSHUFFLE_ID, f["bitshuffle"]._filters)
+            self.assertTrue(f["zstd_shuffle"].shuffle)
+            self.assertEqual(f["empty"].shape, (0,))
+            size = f["zstd"].id.get_storage_size()
+        # the size from memory is the size in the file
+        self.assertEqual(stored_bytes({"a": (data, "zstd")}), size)
+
+
+class TwotimeStorageCase(unittest.TestCase):
+    """three bins of a different character: few bright pixels, many bright
+    ones, and many with hardly a photon"""
+
+    FRAME_NUM = 600
+    SIZES = (40, 3000, 4000)
+    RATES = (1.0, 20.0, 0.003)
+    FORMS = ["raw_dense", "c2", "raw_sparse"]
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        rng = np.random.default_rng(2)
+        self.counts = np.hstack([
+            rng.poisson(rate, (self.FRAME_NUM, size)) for size, rate in zip(self.SIZES, self.RATES)
+        ])
+        self.counts[7] = 0  # a frame without a photon
+        self.qinfo = make_qinfo(self.SIZES)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir)
+
+    def correlate(self, counts=None, dtype=torch.uint8, smooth="sqmap", device="cpu", name="r.h5",
+                  **kwargs):
+        """run the correlator over the counts, write what it yields; returns
+        the correlator and the file"""
+        counts = self.counts if counts is None else counts
+        frames = torch.as_tensor(counts).to(dtype)
+        kwargs.setdefault("det_size", (1, counts.shape[1]))
+        tt = TwotimeCorrelator(self.qinfo, counts.shape[0], device=device, **kwargs)
+        for a in range(0, counts.shape[0], 64):
+            tt.process(frames[a:a + 64].to(device))
+        if smooth is not None:
+            tt.post_process(smooth_method=smooth)
+        fname = os.path.join(self.tmpdir, name)
+        if os.path.exists(fname):
+            os.remove(fname)
+        _, payloads = tt.get_results()
+        for payload in payloads:
+            put_results_in_hdf5(fname, payload)
+        return tt, fname
+
+    def reference(self, smooth="sqmap", counts=None):
+        """c2 of every bin with the loops of the reader's description, in
+        float64"""
+        counts = self.counts if counts is None else counts
+        out = []
+        for n, dq in enumerate(self.qinfo["dq_slc"]):
+            X = counts[:, dq].astype(np.float64)
+            blocks = {"sqmap": [s for s in self.qinfo["sq_slc"] if dq.start <= s.start and s.stop <= dq.stop],
+                      "dqmap": [dq], None: []}[smooth]
+            for s in blocks:
+                a = slice(s.start - dq.start, s.stop - dq.start)
+                avg = X[:, a].mean(axis=1, keepdims=True)
+                avg[avg <= 0] = 1
+                X[:, a] /= avg
+            total = X.sum(axis=1, keepdims=True)
+            total[total <= 0] = 1
+            X *= np.sqrt(X.shape[1]) / total
+            out.append(X @ X.T)
+        return out
+
+
+class TestForms(TwotimeStorageCase):
+    def test_full_is_version_1(self):
+        _, fname = self.correlate()
+        with h5py.File(fname, "r") as f:
+            self.assertEqual(reader.schema_version(f), 1)
+            self.assertEqual(f["/xpcs/twotime"].attrs["boost_corr_version"],
+                             twotime_module.__version__)
+            self.assertEqual(sorted(f["/xpcs/twotime"]),
+                             ["correlation_map", "normalized_g2", "normalized_g2_segments",
+                              "processed_bins"])
+            self.assertEqual(f["/xpcs/twotime/correlation_map/c2_00001"].compression, "lzf")
+            self.assertEqual(reader.forms_of(f), ["c2"] * 3)
+            for (number, dq), ref in zip(reader.bins_of(f), self.reference()):
+                np.testing.assert_allclose(reader.c2_of(f, number), ref, rtol=1e-5, atol=1e-4)
+
+    def test_a_short_run_stores_c2_in_full(self):
+        # up to full_frames frames: the triangle of every bin, no preview
+        for full_frames in (self.FRAME_NUM, 2048):
+            with self.subTest(full_frames=full_frames):
+                _, fname = self.correlate(storage="auto", full_frames=full_frames)
+                with h5py.File(fname, "r") as f:
+                    group = f["/xpcs/twotime"]
+                    self.assertEqual(reader.schema_version(f), 2)
+                    self.assertEqual(reader.forms_of(f), ["c2"] * 3)
+                    self.assertNotIn("bins", group)
+                    self.assertNotIn("preview", group)
+                    self.assertNotIn("preview_frame_edges", group)
+                    self.assertTrue(np.all(np.isnan(group["candidate_bytes"][()])))
+                    c2 = group["correlation_map/c2_00002"]
+                    self.assertIn(ZSTD_ID, c2._filters)
+                    self.assertEqual((c2.dtype, c2.chunks), (np.float32, (256, self.FRAME_NUM)))
+                    for (number, _), ref in zip(reader.bins_of(f), self.reference()):
+                        np.testing.assert_allclose(reader.c2_of(f, number), ref, rtol=1e-5, atol=1e-4)
+
+    def test_a_long_run_stores_the_smallest_form(self):
+        for device in DEVICES:
+            with self.subTest(device=device):
+                tt, fname = self.correlate(storage="auto", full_frames=64, preview_size=64,
+                                           device=device)
+                self.check_forms(tt, fname)
+
+    def check_forms(self, tt, fname, smooth="sqmap", preview_size=64, estimate=0.25):
+        N = self.FRAME_NUM
+        with h5py.File(fname, "r") as f:
+            group = f["/xpcs/twotime"]
+            self.assertEqual(reader.schema_version(f), 2)
+            self.assertEqual(reader.forms_of(f), self.FORMS)
+            self.assertEqual([v.decode() for v in group["candidate_forms"][()]],
+                             ["c2", "raw_dense", "raw_dense_bitshuffle", "raw_sparse"])
+
+            # the choice is the smallest estimate, and the estimate is close
+            sizes = group["candidate_bytes"][()]
+            self.assertEqual(sizes.shape, (3, 4))
+            self.assertFalse(np.any(np.isnan(sizes)))
+            for row, form in zip(sizes, self.FORMS):
+                best = ["c2", "raw_dense", "raw_dense", "raw_sparse"][int(np.argmin(row))]
+                self.assertEqual(best, form)
+            written = {
+                "00001": group["bins/00001/dense"].id.get_storage_size(),
+                "00002": group["correlation_map/c2_00002"].id.get_storage_size(),
+                "00003": sum(group[f"bins/00003/{k}"].id.get_storage_size()
+                             for k in ("indptr", "indices", "data")),
+            }
+            for n, number in enumerate(written):
+                self.assertLess(abs(np.min(sizes[n]) - written[number]) / written[number], estimate)
+
+            # what was measured of the bins
+            nonzero = [(self.counts[:, dq] > 0).mean() for dq in self.qinfo["dq_slc"]]
+            np.testing.assert_allclose(group["nonzero_fraction"][()], nonzero, rtol=0.1)
+            np.testing.assert_allclose(group["mean_count"][()], self.RATES, rtol=0.1)
+            np.testing.assert_array_equal(
+                group["max_count"][()], [self.counts[:, dq].max() for dq in self.qinfo["dq_slc"]])
+
+            # the counts, in the narrowest integers
+            dense = group["bins/00001/dense"]
+            self.assertEqual((dense.dtype, dense.shape), (np.uint8, (N, 40)))
+            np.testing.assert_array_equal(dense[()], self.counts[:, :40])
+            self.assertEqual(group["bins/00003/data"].dtype, np.uint8)
+            self.assertEqual(group["bins/00003/indices"].dtype, np.uint16)  # 4000 pixels
+            self.assertEqual(group["bins/00003/indptr"].shape, (N + 1,))
+            self.assertNotIn("correlation_map/c2_00001", group)
+            self.assertNotIn("bins/00002", group)
+            for number, dq in zip(("00001", "00003"), (self.qinfo["dq_slc"][0], self.qinfo["dq_slc"][2])):
+                np.testing.assert_array_equal(reader.counts_of(f, number), self.counts[:, dq])
+                np.testing.assert_array_equal(reader.counts_of(f, number, slice(100, 357)),
+                                              self.counts[100:357, dq])
+                np.testing.assert_array_equal(reader.pixels_of(f, number),
+                                              np.arange(dq.start, dq.stop))
+                self.assertEqual(group[f"bins/{number}/smooth_group"].dtype, np.uint8)
+            self.assertIsNone(reader.counts_of(f, "00002"))
+
+            # c2 back from every form, and g2 as from the full map
+            for (number, _), ref in zip(reader.bins_of(f), self.reference(smooth)):
+                np.testing.assert_allclose(reader.c2_of(f, number), ref, rtol=1e-5, atol=1e-4)
+                np.testing.assert_allclose(reader.c2_of(f, number, slice(5, 9)), ref[5:9], rtol=1e-5, atol=1e-4)
+                n = int(number) - 1
+                np.testing.assert_allclose(group["normalized_g2"][:, n],
+                                           naive_diagonal_means(ref), rtol=1e-4)
+                part = N // 5
+                for k in range(5):
+                    sl = slice(k * part, (k + 1) * part)
+                    np.testing.assert_allclose(group["normalized_g2_segments"][:, k, n],
+                                               naive_diagonal_means(ref[sl, sl]), rtol=1e-4)
+
+            # a preview for the bins that have no c2, with the edges of its blocks
+            edges = reader.frame_edges_of(f)
+            np.testing.assert_array_equal(edges, tt.preview_edges)
+            self.assertEqual((edges[0], edges[-1]), (0, N))
+            self.assertLessEqual(len(edges) - 1, preview_size)
+            self.assertEqual(reader.preview_of(f, "00002"), (None, None))
+            for number, ref in zip(("00001", "00003"), (self.reference(smooth)[0], self.reference(smooth)[2])):
+                preview, _ = reader.preview_of(f, number)
+                self.assertEqual((preview.dtype, preview.shape), (np.float32, (len(edges) - 1,) * 2))
+                np.testing.assert_allclose(preview, self.block_average(ref, edges), atol=2e-4)
+
+    @staticmethod
+    def block_average(c2, edges):
+        """c2 averaged over the blocks of frames, the t1 = t2 elements left out"""
+        M = len(edges) - 1
+        out = np.zeros((M, M))
+        c2 = c2.copy()
+        self_term = np.diagonal(c2).copy()
+        for a in range(M):
+            for b in range(M):
+                block = c2[edges[a]:edges[a + 1], edges[b]:edges[b + 1]]
+                if a != b:
+                    out[a, b] = block.mean()
+                elif block.size > 1:
+                    size = block.shape[0]
+                    out[a, b] = (block.sum() - self_term[edges[a]:edges[a + 1]].sum()) / (size * size - size)
+        for a in range(M):
+            if edges[a + 1] - edges[a] == 1:
+                out[a, a] = out[a, a - 1 if a > 0 else 1]
+        return out
+
+    def test_smoothing_modes_and_chunks(self):
+        # the pixels and the rows in pieces, as for a bin too large for one
+        for smooth in ("dqmap", None):
+            with self.subTest(smooth=smooth), \
+                    patch.object(twotime_module, "CHUNK_BYTES", 4 * self.FRAME_NUM * 700), \
+                    patch.object(twotime_module, "DIAGONAL_ROWS", 100), \
+                    patch.object(twotime_module, "RAW_BLOCK_BYTES", 1024), \
+                    patch.object(twotime_module, "RAW_SAMPLE_ELEMENTS", 20000):
+                tt, fname = self.correlate(storage="auto", full_frames=64, preview_size=70,
+                                           smooth=smooth)
+                # the samples are too small here for a size to go by
+                self.check_forms(tt, fname, smooth, preview_size=70, estimate=1.0)
+                with h5py.File(fname, "r") as f:
+                    groups = f["/xpcs/twotime/bins/00001/smooth_group"][()]
+                    self.assertEqual(sorted(set(groups)), {"dqmap": [1], None: [0]}[smooth])
+
+    def test_the_last_block_of_a_preview(self):
+        # 25 frames in blocks of 4: the last block is one frame, without a
+        # pair of its own
+        counts = self.counts[:25]
+        tt, fname = self.correlate(counts=counts, storage="auto", full_frames=8, preview_size=8)
+        ref = self.reference(counts=counts)
+        with h5py.File(fname, "r") as f:
+            edges = reader.frame_edges_of(f)
+            np.testing.assert_array_equal(edges, [0, 4, 8, 12, 16, 20, 24, 25])
+            for number in ("00001", "00003"):
+                if reader.form_of(f, number) == "c2":
+                    continue
+                preview, _ = reader.preview_of(f, number)
+                expected = self.block_average(ref[int(number) - 1], edges)
+                np.testing.assert_allclose(preview, expected, atol=2e-4)
+                self.assertEqual(preview[-1, -1], preview[-1, -2])
+
+    def test_wider_frames(self):
+        # counts that come as int32 are kept in bfloat16 and stored as integers
+        tt, fname = self.correlate(dtype=torch.int32, storage="auto", full_frames=64, preview_size=64)
+        self.assertEqual(tt.cache.dtype, torch.bfloat16)
+        self.check_forms(tt, fname)
+
+    def test_averaged_frames_are_not_counts(self):
+        # frames that are not integers have no raw form
+        counts = self.counts.reshape(-1, 2, self.counts.shape[1]).mean(axis=1)
+        tt, fname = self.correlate(counts=counts, dtype=torch.float32, storage="auto", full_frames=64)
+        self.assertFalse(tt.frames_integer)
+        with h5py.File(fname, "r") as f:
+            self.assertEqual(reader.forms_of(f), ["c2"] * 3)
+            self.assertNotIn("bins", f["/xpcs/twotime"])
+            sizes = f["/xpcs/twotime/candidate_bytes"][()]
+            self.assertFalse(np.any(np.isnan(sizes[:, 0])))
+            self.assertTrue(np.all(np.isnan(sizes[:, 1:])))
+
+    def test_too_many_frames_for_c2(self):
+        # beyond GRAM_FRAMES c2 is not a form to choose from
+        with patch.object(twotime_module, "GRAM_FRAMES", 100):
+            _, fname = self.correlate(storage="auto", full_frames=64, preview_size=64)
+        with h5py.File(fname, "r") as f:
+            self.assertEqual(reader.forms_of(f), ["raw_dense", "raw_dense", "raw_sparse"])
+            self.assertTrue(np.all(np.isnan(f["/xpcs/twotime/candidate_bytes"][:, 0])))
+            for (number, _), ref in zip(reader.bins_of(f), self.reference()):
+                np.testing.assert_allclose(reader.c2_of(f, number), ref, rtol=1e-5, atol=1e-4)
+
+    def test_a_reset_correlator(self):
+        tt, _ = self.correlate(storage="auto", full_frames=64, preview_size=64)
+        tt.reset()
+        self.assertEqual((tt.stored_form, tt.candidate_bytes, tt.bin_features), ([], [], []))
+
+    def test_unknown_storage(self):
+        with self.assertRaisesRegex(ValueError, "storage must be"):
+            TwotimeCorrelator(self.qinfo, 16, det_size=(1, sum(self.SIZES)), storage="best")
+
+
+class TestReader(TwotimeStorageCase):
+    def test_a_file_of_a_newer_version(self):
+        _, fname = self.correlate(storage="auto", full_frames=64, preview_size=64)
+        with h5py.File(fname, "a") as f:
+            f["/xpcs/twotime"].attrs["schema_version"] = 3
+        with h5py.File(fname, "r") as f:
+            for call in (reader.schema_version, reader.forms_of, lambda f: reader.c2_of(f, "00001")):
+                with self.assertRaisesRegex(ValueError, "schema version 3"):
+                    call(f)
+
+    def test_a_file_without_the_version(self):
+        # the files before the version was written
+        _, fname = self.correlate()
+        with h5py.File(fname, "a") as f:
+            del f["/xpcs/twotime"].attrs["schema_version"]
+        with h5py.File(fname, "r") as f:
+            self.assertEqual(reader.schema_version(f), 1)
+            self.assertEqual(reader.forms_of(f), ["c2"] * 3)
+            self.assertEqual(reader.c2_of(f, "00001").shape, (self.FRAME_NUM,) * 2)
+            self.assertIsNone(reader.frame_edges_of(f))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -361,6 +361,8 @@ def _build_analysis(
     bin_time_s,
     smooth,
     dq_selection,
+    c2_storage,
+    c2_full_frames,
     analysis_kwargs,
     scattering=True,
     reserved_memory=None,
@@ -380,6 +382,8 @@ def _build_analysis(
         "max_memory": max_memory,
         "dq_selection": dq_selection,
         "scattering": scattering,
+        "c2_storage": c2_storage,
+        "c2_full_frames": c2_full_frames,
     }
 
     def _factory(dset):
@@ -463,6 +467,8 @@ def solve_correlation(
     # twotime-specific
     dq_selection: Optional[Union[str, Path]] = None,
     smooth: str = "sqmap",
+    c2_storage: str = "full",
+    c2_full_frames: int = 2048,
     **kwargs: Any,
 ) -> None:
     use_event = signal_spill not in (None, "none")
@@ -543,6 +549,8 @@ def solve_correlation(
         bin_time_s=bin_time_s,
         smooth=smooth,
         dq_selection=dq_selection,
+        c2_storage=c2_storage,
+        c2_full_frames=c2_full_frames,
         analysis_kwargs=analysis_kwargs,
     )
     if analysis_type == "Both":

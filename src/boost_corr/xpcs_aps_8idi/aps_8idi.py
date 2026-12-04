@@ -18,6 +18,16 @@ key = {
     "c2_delay": "/xpcs/twotime/delay_list",
     "twotime_config": "/xpcs/twotime/config",
     "processed_bins": "/xpcs/twotime/processed_bins",
+    # the attributes of the twotime group: schema_version, boost_corr_version
+    "twotime_attrs": "/xpcs/twotime",
+    # with schema version 2: how every bin is stored, see twotime_result.py
+    "c2_stored_form": "/xpcs/twotime/stored_form",
+    "c2_candidate_forms": "/xpcs/twotime/candidate_forms",
+    "c2_candidate_bytes": "/xpcs/twotime/candidate_bytes",
+    "c2_nonzero_fraction": "/xpcs/twotime/nonzero_fraction",
+    "c2_mean_count": "/xpcs/twotime/mean_count",
+    "c2_max_count": "/xpcs/twotime/max_count",
+    "c2_preview_frame_edges": "/xpcs/twotime/preview_frame_edges",
     "event_config": "/xpcs/event/config",
     "event_run_info": "/xpcs/event/run_info",
     "event_delay_list_acf": "/xpcs/event/delay_list_acf",

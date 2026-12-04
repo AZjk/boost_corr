@@ -158,6 +158,29 @@ boost_corr -t Twotime -i -1 \
   -v
 ```
 
+The two-time map of a bin has frames x frames elements. By default its upper
+triangle is stored for every bin. With `--c2-storage auto` a run of more than
+2048 frames (`--c2-full-frames`) stores every bin in the smallest of three
+exact forms, chosen by compressing a few samples of it: the triangle, the
+photon counts of the bin as a dense array, or the same counts as CSR. A bin
+stored by its counts also gets a preview, the map averaged over blocks of
+frames (at most 1024 a side) with the frame edges of the blocks. These files
+are compressed with zstd and carry `schema_version` 2 on `/xpcs/twotime`
+(1, or no attribute: triangles only); `boost_corr.xpcs_aps_8idi.twotime_result`
+describes the layout and reads every form back:
+
+```python
+import h5py
+from boost_corr.xpcs_aps_8idi import twotime_result
+
+with h5py.File('/output/sample_001_results.hdf', 'r') as f:
+    for number, dq in twotime_result.bins_of(f):
+        if twotime_result.form_of(f, number) == 'c2':
+            c2 = twotime_result.c2_of(f, number)
+        else:
+            preview, frame_edges = twotime_result.preview_of(f, number)
+```
+
 #### Using Custom Metadata File
 
 By default, boost-corr searches for metadata files (`*_metadata.hdf`) in the raw data directory. You can specify a custom metadata file:
@@ -222,6 +245,11 @@ Options:
                         -e/--end-frame, -a/--avg-frame, -f/--stride-frame), which the event path
                         does not apply.
   -d, --dq-selection    DQ selection (e.g., "1,2,5-7" or "all") [default: all]
+  --c2-storage          What Twotime stores of c2: full (the upper triangle of every
+                        bin) or auto (schema version 2: the smallest exact form of
+                        every bin of a long run, with a preview) [default: full]
+  --c2-full-frames      With --c2-storage auto, a run of up to this many frames
+                        stores c2 in full [default: 2048]
   -v, --verbose         Enable verbose output
   -G, --save-G2         Save G2, IP, and IF to file
   -n, --dry-run         Show arguments without executing

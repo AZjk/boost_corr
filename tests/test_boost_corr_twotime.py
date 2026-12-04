@@ -258,7 +258,10 @@ class TestFrameCache(unittest.TestCase):
                     self.check(res, self.counts, smooth)
                     for a, b in zip(ref, res):
                         for key in a:
-                            np.testing.assert_allclose(a[key], b[key], atol=1e-5)
+                            if isinstance(a[key], dict):
+                                self.assertEqual(a[key], b[key])
+                            else:
+                                np.testing.assert_allclose(a[key], b[key], atol=1e-5)
 
     def test_averaged_frames(self):
         # frames that are not integers lose some bits in bfloat16, and none

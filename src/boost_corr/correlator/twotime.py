@@ -1,14 +1,73 @@
+"""Two-time correlation of the dynamic q bins, and what of it goes to the file.
+
+c2 of a bin of n pixels, I(t, p) being its intensities after the smoothing::
+
+    c2(t1, t2) = n * sum_p I(t1, p) I(t2, p) / (sum_p I(t1, p) * sum_p I(t2, p))
+
+g2 of the bin is the mean of every diagonal of c2, and is always stored.
+``storage`` says how c2 itself is:
+
+* "full" (schema version 1): the upper triangle of c2 of every bin.
+* "auto" (schema version 2, zstd): the triangle as well for a run of up to
+  ``full_frames`` frames. A longer run stores every bin in the form that takes
+  the fewest bytes, found by compressing a few samples of each:
+
+  - "c2": the upper triangle, whose size grows with frames squared;
+  - "raw_dense": the photon counts of the bin, (frames, pixels), in the
+    narrowest integers that hold them;
+  - "raw_sparse": the same counts as CSR by frame.
+
+  All three are exact: c2 is formed again from the counts as it was here
+  (``boost_corr.xpcs_aps_8idi.twotime_result``). A bin stored by its counts
+  also gets a preview, c2 averaged over blocks of frames, at most
+  ``preview_size`` blocks a side, with the frame edges of the blocks.
+"""
+
 import logging
+import math
 
 import numpy as np
 import torch
 
+from .. import __version__
 from .base import FrameCorrelator
+from .storage import (
+    BITSHUFFLE,
+    CHUNK_ROWS,
+    ZSTD,
+    ZSTD_SHUFFLE,
+    RowBlocks,
+    Stored,
+    integer_dtype,
+    narrow_integers,
+    stored_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
 # the pixels of a bin are turned into float32 this many bytes at a time
 CHUNK_BYTES = 2**30
+# a run of up to this many frames always stores c2 in full
+FULL_FRAMES = 2048
+# the most blocks of frames a side of a preview has
+PREVIEW_SIZE = 1024
+# c2 in full is formed on the device: beyond this many frames (4 GB) it is
+# not a form to choose from
+GRAM_FRAMES = 32768
+# rows of c2 whose diagonals are summed at a time
+DIAGONAL_ROWS = 1024
+# the samples a form is sized from: this many, of CHUNK_ROWS frames each
+SAMPLES = 3
+# the counts of a sample: fewer frames of a bin of many pixels, since
+# compressing more of them only costs time
+RAW_SAMPLE_ELEMENTS = 2**20
+# the counts go to the host this many bytes of int32 at a time
+RAW_BLOCK_BYTES = 2**28
+
+SCHEMA_VERSION = {"full": 1, "auto": 2}
+FORM_C2, FORM_RAW_DENSE, FORM_RAW_SPARSE = "c2", "raw_dense", "raw_sparse"
+# the columns of candidate_bytes
+CANDIDATES = (FORM_C2, FORM_RAW_DENSE, FORM_RAW_DENSE + "_bitshuffle", FORM_RAW_SPARSE)
 
 
 def cache_dtype(frame_dtype):
@@ -22,34 +81,38 @@ def cache_dtype(frame_dtype):
     return torch.bfloat16
 
 
-def create_diagonal_index(N=512, device="cpu"):
+def add_diagonal_sums(total, upper):
     """
-    create a matrix of indices for diagonal averaging
-    :param N: size of the matrix
-    :return: NxN matrix with indices for diagonal averaging
-    Example:
-    >>> create_diagonal_index(5)
-    tensor([[0, 1, 2, 3, 4],
-            [1, 0, 1, 2, 3],
-            [2, 1, 0, 1, 2],
-            [3, 2, 1, 0, 1],
-            [4, 3, 2, 1, 0]])
+    Add the sums of the diagonals of a block of rows of a symmetric matrix
+    to total: upper[b, c] is the element (r0 + b, r0 + c), the rows from the
+    diagonal on, and it is on the diagonal c - b. No lag index of the size of
+    the matrix is needed.
     """
-    indices = torch.arange(N, device=device)
-    diag_mat = torch.abs(indices.unsqueeze(0) - indices.unsqueeze(1))
-    return diag_mat
+    R, W = upper.shape
+    # every row followed by R zeros, then read from one element further on
+    # for every row: the elements of a diagonal line up in a column
+    padded = upper.new_zeros((R, W + R))
+    padded[:, :W] = upper
+    shifted = padded.view(-1).as_strided((R, W), (W + R + 1, 1))
+    total[:W] += shifted.sum(dim=0)
 
 
-def compute_diagonal_average(index, weights):
+def diagonal_means(c2):
+    """the mean of every diagonal of a symmetric (N, N) matrix, as float32"""
+    N = c2.shape[0]
+    total = torch.zeros(N, dtype=torch.float64, device=c2.device)
+    for r0 in range(0, N, DIAGONAL_ROWS):
+        add_diagonal_sums(total, c2[r0 : r0 + DIAGONAL_ROWS, r0:])
+    return (total / (N - torch.arange(N, device=c2.device))).float()
+
+
+def frame_blocks(frame_num, size):
     """
-    compute the diagonal average of a matrix using precomputed indices and weights
-    :param index:  matrix with indices for diagonal averaging
-    :param weights: NxN matrix with weights for diagonal averaging
+    the edges of the blocks of frames a preview averages over: at most size
+    blocks of the same length, but for the last, which has what is left
     """
-    # index and weights must be both one d;
-    tot = torch.bincount(index, weights=weights)
-    pts = torch.bincount(index)
-    return tot / pts
+    step = max(1, math.ceil(frame_num / size))
+    return np.array(list(range(0, frame_num, step)) + [frame_num], dtype=np.int64)
 
 
 class TwotimeCorrelator(FrameCorrelator):
@@ -75,8 +138,17 @@ class TwotimeCorrelator(FrameCorrelator):
         dtype=None,
         frame_idx=None,
         scattering=True,
+        storage="full",
+        full_frames=FULL_FRAMES,
+        preview_size=PREVIEW_SIZE,
     ) -> None:
         super().__init__(det_size, frame_num, device, mask_crop, scattering)
+        if storage not in SCHEMA_VERSION:
+            raise ValueError(f"storage must be one of {sorted(SCHEMA_VERSION)}, got {storage!r}")
+        # what of c2 goes to the file, see the module
+        self.storage = storage
+        self.full_frames = int(full_frames)
+        self.preview_edges = frame_blocks(frame_num, int(preview_size))
 
         self.dq_idx = qinfo["dq_idx"]
         self.dq_slc = qinfo["dq_slc"]
@@ -117,12 +189,20 @@ class TwotimeCorrelator(FrameCorrelator):
             self.prepare_cache(self.dtype)
 
         self.window = window
+        # counts can be stored as integers; averaged frames cannot
+        self.frames_integer = True
+        self.clear_results()
 
+    def clear_results(self):
         self.g2full = []
         self.g2partial = []
         # set by post_process; the frames are not smoothed without it
         self.smooth_method = None
         self.c2_idx = 1
+        # per bin, with storage "auto"
+        self.stored_form = []
+        self.candidate_bytes = []
+        self.bin_features = []
 
     def group_sq_slices(self):
         """the sq slices inside of each dq slice, in the order of the pixels"""
@@ -172,6 +252,8 @@ class TwotimeCorrelator(FrameCorrelator):
             device=device,
             frame_idx=plan["frame_idx"],
             scattering=kwargs.get("scattering", True),
+            storage=kwargs.get("c2_storage", "full"),
+            full_frames=kwargs.get("c2_full_frames", FULL_FRAMES),
         )
 
     @staticmethod
@@ -187,7 +269,8 @@ class TwotimeCorrelator(FrameCorrelator):
 
     def describe(self):
         logger.info(
-            f"twotime: {len(self.dq_slc)} dynamic q bins, method {self.method}"
+            f"twotime: {len(self.dq_slc)} dynamic q bins, method {self.method}, "
+            f"storage {self.storage}"
         )
         # a new cache is logged when the first frames set its dtype
         if self.cache is not None:
@@ -201,10 +284,7 @@ class TwotimeCorrelator(FrameCorrelator):
         if self.method == "window":
             self.c2.zero_()
             self.c2_ptr = 0
-        self.g2full = []
-        self.g2partial = []
-        self.smooth_method = None
-        self.c2_idx = 1
+        self.clear_results()
 
     def process(self, x):
         x = self.accept(x)
@@ -215,6 +295,7 @@ class TwotimeCorrelator(FrameCorrelator):
         if self.method == "normal":
             if self.cache_ptr == 0:
                 self.prepare_cache(x.dtype)
+                self.frames_integer = not x.dtype.is_floating_point
             sz = x.shape[0]
             self.cache[self.cache_ptr : self.cache_ptr + sz] = x
             self.cache_ptr += sz
@@ -243,17 +324,14 @@ class TwotimeCorrelator(FrameCorrelator):
             blocks.append((slice(pos, dq.stop), False))
         return blocks
 
-    def correlate_bin(self, n):
+    def bin_chunks(self, n):
         """
-        c2 of dq bin n, of the shape (frames, frames) in float32:
-        c2(t1, t2) = <I(t1) I(t2)> / (<I(t1)> <I(t2)>) over the pixels of the
-        bin, after the smoothing. The cache is not changed.
+        The pixels of dq bin n as float32 pieces of the shape (frames,
+        pixels), smoothed: every piece is at most CHUNK_BYTES, and new, so the
+        cache is not changed by what is done to it.
         """
-        dq = self.dq_slc[n]
         frame_num = self.cache.shape[0]
         opts = {"dtype": torch.float32, "device": self.device}
-        gram = torch.zeros((frame_num, frame_num), **opts)
-        total = torch.zeros(frame_num, **opts)
         step = max(1, CHUNK_BYTES // (4 * frame_num))
 
         for block, smoothed in self.smooth_blocks(n):
@@ -279,8 +357,22 @@ class TwotimeCorrelator(FrameCorrelator):
                     # get rid of the zeros
                     scale[scale <= 0] = 1
                     x /= scale
-                gram.addmm_(x, x.T)
-                total += x.sum(dim=1)
+                yield x
+
+    def correlate_bin(self, n):
+        """
+        c2 of dq bin n, of the shape (frames, frames) in float32:
+        c2(t1, t2) = <I(t1) I(t2)> / (<I(t1)> <I(t2)>) over the pixels of the
+        bin, after the smoothing. The cache is not changed.
+        """
+        dq = self.dq_slc[n]
+        frame_num = self.cache.shape[0]
+        opts = {"dtype": torch.float32, "device": self.device}
+        gram = torch.zeros((frame_num, frame_num), **opts)
+        total = torch.zeros(frame_num, **opts)
+        for x in self.bin_chunks(n):
+            gram.addmm_(x, x.T)
+            total += x.sum(dim=1)
 
         total[total <= 0] = 1
         norm = 1.0 / total
@@ -288,6 +380,225 @@ class TwotimeCorrelator(FrameCorrelator):
         gram *= norm[:, None]
         gram *= dq.stop - dq.start
         return gram
+
+    def bin_scale(self, n):
+        """
+        What every frame of the chunks of dq bin n is multiplied by so that
+        c2 = X X^T: sqrt(pixels) over the sum of the frame.
+        """
+        total = torch.zeros(self.cache.shape[0], dtype=torch.float32, device=self.device)
+        for x in self.bin_chunks(n):
+            total += x.sum(dim=1)
+        total[total <= 0] = 1
+        dq = self.dq_slc[n]
+        return math.sqrt(dq.stop - dq.start) / total
+
+    def correlate_bin_streamed(self, n, scale, num_partials=5):
+        """
+        g2 of dq bin n, g2 of the segments and the preview, without c2: the
+        product of a block of rows with the rows from it on gives its
+        diagonal sums and is dropped, and the block averages of c2 are the
+        product of the block averages of the frames. The device holds a block
+        of rows of c2 at a time, not frames squared.
+        """
+        N = self.frame_num
+        dev = self.device
+        partial_len = N // num_partials
+        # ranges of rows that end where a segment does: (begin, end, segment)
+        ranges = [(k * partial_len, (k + 1) * partial_len, k) for k in range(num_partials)]
+        if num_partials * partial_len < N:
+            ranges.append((num_partials * partial_len, N, None))
+        total = torch.zeros(N, dtype=torch.float64, device=dev)
+        partial = torch.zeros((num_partials, partial_len), dtype=torch.float64, device=dev)
+
+        lengths = torch.as_tensor(np.diff(self.preview_edges), device=dev)
+        M = lengths.numel()
+        block_of_frame = torch.repeat_interleave(torch.arange(M, device=dev), lengths)
+        preview = torch.zeros((M, M), dtype=torch.float32, device=dev)
+        self_term = torch.zeros(N, dtype=torch.float64, device=dev)
+
+        for x in self.bin_chunks(n):
+            x *= scale[:, None]
+            for begin, end, segment in ranges:
+                for r0 in range(begin, end, DIAGONAL_ROWS):
+                    r1 = min(r0 + DIAGONAL_ROWS, end)
+                    upper = x[r0:r1] @ x[r0:].T
+                    add_diagonal_sums(total, upper)
+                    if segment is not None:
+                        add_diagonal_sums(partial[segment], upper[:, : end - r0])
+                    del upper
+            means = torch.zeros((M, x.shape[1]), dtype=torch.float32, device=dev)
+            means.index_add_(0, block_of_frame, x)
+            means /= lengths[:, None]
+            preview.addmm_(means, means.T)
+            # c2(t, t) of every frame; x is not used after this
+            self_term += x.square_().sum(dim=1)
+
+        g2 = (total / (N - torch.arange(N, device=dev))).float()
+        g2partial = (partial / (partial_len - torch.arange(partial_len, device=dev))).float()
+
+        # a block on the diagonal without its t1 = t2 elements, which have
+        # the shot noise on top of the correlation
+        size = lengths.double()
+        block_self = torch.zeros(M, dtype=torch.float64, device=dev)
+        block_self.index_add_(0, block_of_frame, self_term)
+        pairs = size * size - size
+        diagonal = (preview.diagonal().double() * size * size - block_self) / pairs.clamp(min=1)
+        preview.diagonal().copy_(diagonal)
+        # a block of one frame has no pair: the value next to it
+        for m in torch.nonzero(pairs == 0).reshape(-1).tolist():
+            if M > 1:
+                preview[m, m] = preview[m, m - 1 if m > 0 else 1]
+        return g2, g2partial, preview
+
+    # ------------------------------------------------------- the stored forms
+    def sample_frames(self):
+        """the frames a form is sized from: SAMPLES slices of CHUNK_ROWS,
+        spread over the run"""
+        N = self.frame_num
+        rows = min(CHUNK_ROWS, N)
+        starts = sorted({int(v) for v in np.linspace(0, N - rows, SAMPLES)})
+        return [slice(a, a + rows) for a in starts]
+
+    def counts_block(self, frames, n):
+        """the counts of dq bin n in the frames, as integers on the device"""
+        block = self.cache[frames, self.dq_slc[n]]
+        if block.dtype.is_floating_point:
+            # counts that came as wider integers are kept in bfloat16
+            block = block.to(torch.int32)
+        return block
+
+    def triangle_bytes(self, n, scale, samples):
+        """the bytes the upper triangle of c2 of dq bin n takes in the file,
+        from the rows of the samples"""
+        N = self.frame_num
+        dev = self.device
+        rows = [torch.zeros((sl.stop - sl.start, N), dtype=torch.float32, device=dev) for sl in samples]
+        for x in self.bin_chunks(n):
+            x *= scale[:, None]
+            for block, sl in zip(rows, samples):
+                block.addmm_(x[sl], x.T)
+        columns = torch.arange(N, device=dev)
+        size = 0
+        for block, sl in zip(rows, samples):
+            # the file has zeros below the diagonal
+            block[columns[None, :] < torch.arange(sl.start, sl.stop, device=dev)[:, None]] = 0
+            size += stored_bytes({"c2": (block.cpu().numpy(), ZSTD)})
+        return size * N / sum(sl.stop - sl.start for sl in samples)
+
+    def raw_bytes(self, n, samples, dtype):
+        """the bytes the counts of dq bin n take in the file as a dense array,
+        with either filter, and as CSR, from the frames of the samples; and
+        the share of nonzero entries and the mean count of the samples"""
+        npix = self.dq_slc[n].stop - self.dq_slc[n].start
+        size = dict.fromkeys(CANDIDATES[1:], 0)
+        nonzero = photons = sampled = 0
+        rows = max(1, min(CHUNK_ROWS, RAW_SAMPLE_ELEMENTS // npix))
+        for sl in samples:
+            block = self.counts_block(slice(sl.start, min(sl.start + rows, sl.stop)), n)
+            where = torch.nonzero(block)
+            frame, column = where[:, 0].cpu().numpy(), where[:, 1].cpu().numpy()
+            dense = block.cpu().numpy().astype(dtype)
+            size[CANDIDATES[1]] += stored_bytes({"dense": (dense, ZSTD)})
+            size[CANDIDATES[2]] += stored_bytes({"dense": (dense, BITSHUFFLE)})
+            indptr = np.cumsum(np.bincount(frame, minlength=dense.shape[0]))
+            size[CANDIDATES[3]] += stored_bytes({
+                "indptr": (narrow_integers(indptr), ZSTD_SHUFFLE),
+                "indices": (column.astype(integer_dtype(npix)), ZSTD_SHUFFLE),
+                "data": (dense[frame, column], ZSTD_SHUFFLE),
+            })
+            nonzero += frame.size
+            photons += float(dense.sum(dtype=np.float64))
+            sampled += dense.shape[0]
+        scale = self.frame_num / sampled
+        return {k: v * scale for k, v in size.items()}, nonzero / (sampled * npix), photons / (sampled * npix)
+
+    def choose_form(self, n, scale):
+        """
+        The form dq bin n takes the fewest bytes in, of those that hold it
+        exactly: (form, filter of a dense array, dtype of the counts). The
+        sizes of the candidates and what was measured of the bin are kept for
+        the file.
+        """
+        N = self.frame_num
+        samples = self.sample_frames()
+        sizes = dict.fromkeys(CANDIDATES, np.nan)
+        features = [np.nan, np.nan, np.nan]
+        dtype = None
+        if N <= GRAM_FRAMES:
+            sizes[FORM_C2] = self.triangle_bytes(n, scale, samples)
+        if self.frames_integer:
+            column = self.cache[:, self.dq_slc[n]]
+            low, high = int(column.min()), int(column.max())
+            dtype = integer_dtype(high, low)
+            raw, nonzero, mean = self.raw_bytes(n, samples, dtype)
+            sizes.update(raw)
+            features = [nonzero, mean, high]
+        if all(np.isnan(v) for v in sizes.values()):
+            # averaged frames of a run too long for the device: there is no
+            # other form than c2
+            logger.warning(f"c2 of {N} frames is formed on the device: the frames are not counts")
+            sizes[FORM_C2] = np.inf
+        best = min((k for k in CANDIDATES if not np.isnan(sizes[k])), key=sizes.get)
+        self.candidate_bytes.append([sizes[k] for k in CANDIDATES])
+        self.bin_features.append(features)
+        if best.startswith(FORM_RAW_DENSE):
+            return FORM_RAW_DENSE, BITSHUFFLE if best.endswith("bitshuffle") else ZSTD, dtype
+        return best, None, dtype
+
+    def smooth_groups(self, n):
+        """for every pixel of dq bin n, the pixels it is smoothed with: 0 for
+        none, else the number of its group, from 1"""
+        dq = self.dq_slc[n]
+        groups = np.zeros(dq.stop - dq.start, dtype=np.int64)
+        number = 0
+        for block, smoothed in self.smooth_blocks(n):
+            if smoothed:
+                number += 1
+                groups[block.start - dq.start : block.stop - dq.start] = number
+        return groups
+
+    def detector_pixels(self, n):
+        """the detector pixel (row-major index) of every pixel of dq bin n"""
+        dq = self.dq_slc[n]
+        pixels = torch.arange(dq.start, dq.stop, device=self.device)
+        if self.frame_idx is not None:
+            pixels = self.frame_idx[pixels]
+        if self.mask_crop is not None:
+            pixels = torch.as_tensor(self.mask_crop, device=self.device)[pixels]
+        return pixels.cpu().numpy()
+
+    def raw_payload(self, n, number, form, dense_filter, dtype):
+        """the counts of dq bin n as they go to the file under bins/<number>/:
+        a dense array a block of frames at a time, or CSR by frame; with the
+        smoothing group and the detector pixel of every column"""
+        N = self.frame_num
+        npix = self.dq_slc[n].stop - self.dq_slc[n].start
+        prefix = f"bins/{number}/"
+        # whole chunks of the file at a time
+        step = max(1, RAW_BLOCK_BYTES // (4 * npix * CHUNK_ROWS)) * CHUNK_ROWS
+        blocks = [slice(a, min(a + step, N)) for a in range(0, N, step)]
+        parts = {}
+        if form == FORM_RAW_DENSE:
+            dense = (self.counts_block(sl, n).cpu().numpy().astype(dtype) for sl in blocks)
+            parts[prefix + "dense"] = RowBlocks((N, npix), dtype, dense, dense_filter)
+        else:
+            indptr = np.zeros(N + 1, dtype=np.int64)
+            indices, data = [], []
+            for sl in blocks:
+                block = self.counts_block(sl, n)
+                # in the order of the frames, then of the pixels
+                where = torch.nonzero(block)
+                per_frame = torch.bincount(where[:, 0], minlength=block.shape[0])
+                indptr[sl.start + 1 : sl.stop + 1] = per_frame.cpu().numpy()
+                indices.append(where[:, 1].cpu().numpy().astype(integer_dtype(npix)))
+                data.append(block[where[:, 0], where[:, 1]].cpu().numpy().astype(dtype))
+            parts[prefix + "indptr"] = Stored(narrow_integers(np.cumsum(indptr)), ZSTD_SHUFFLE)
+            parts[prefix + "indices"] = Stored(np.concatenate(indices), ZSTD_SHUFFLE)
+            parts[prefix + "data"] = Stored(np.concatenate(data), ZSTD_SHUFFLE)
+        parts[prefix + "smooth_group"] = Stored(narrow_integers(self.smooth_groups(n)), ZSTD_SHUFFLE)
+        parts[prefix + "pixel"] = Stored(narrow_integers(self.detector_pixels(n)), ZSTD_SHUFFLE)
+        return parts
 
     def process_window(self, x):
         if self.cache_ptr >= 2 * self.window:
@@ -333,13 +644,35 @@ class TwotimeCorrelator(FrameCorrelator):
         yield from twotime_gen
 
     def get_twotime_generator(self, **kwargs):
-        for c2 in self.calc_normal_twotime(**kwargs):
-            yield {f"correlation_map/c2_{self.c2_idx:05d}": c2}
-            self.c2_idx += 1
+        """
+        One dict per dynamic q bin with what goes to the file for it,
+        computed when it is asked for, then one with g2 of the bins, the bins
+        processed, the schema version and, with storage "auto", how every bin
+        is stored.
+        """
+        yield from self.calc_normal_twotime(**kwargs)
 
         self.g2full = torch.stack(self.g2full).swapaxes(0, 1)
         self.g2partial = torch.stack(self.g2partial).permute(2, 1, 0)
-        results = {"c2_g2": self.g2full, "c2_g2_segments": self.g2partial, "processed_bins": self.dq_idx}
+        results = {
+            "c2_g2": self.g2full,
+            "c2_g2_segments": self.g2partial,
+            "processed_bins": self.dq_idx,
+            "twotime_attrs": {
+                "schema_version": SCHEMA_VERSION[self.storage],
+                "boost_corr_version": __version__,
+            },
+        }
+        if self.storage == "auto":
+            results["c2_stored_form"] = np.array(self.stored_form, dtype="S")
+            results["c2_candidate_forms"] = np.array(CANDIDATES, dtype="S")
+            results["c2_candidate_bytes"] = np.array(self.candidate_bytes, dtype=np.float64)
+            features = np.array(self.bin_features, dtype=np.float64).reshape(-1, 3)
+            results["c2_nonzero_fraction"] = features[:, 0]
+            results["c2_mean_count"] = features[:, 1]
+            results["c2_max_count"] = features[:, 2]
+            if any(form != FORM_C2 for form in self.stored_form):
+                results["c2_preview_frame_edges"] = self.preview_edges
 
         for k, v in results.items():
             if isinstance(v, torch.Tensor):
@@ -347,27 +680,47 @@ class TwotimeCorrelator(FrameCorrelator):
         yield results
 
     def calc_normal_twotime(self, num_partials=5):
-        diag_mat = create_diagonal_index(self.frame_num, device=self.device)
-        diag_mat_1d = diag_mat.reshape(-1)
-        partial_len = self.frame_num // num_partials
-        diag_mat_1d_par = diag_mat[0:partial_len, 0:partial_len].reshape(-1)
+        """
+        What goes to the file for every dynamic q bin in turn, by its key:
+        the upper triangle of c2 under correlation_map/c2_NNNNN, or the
+        counts under bins/NNNNN/ with a preview under preview/c2_NNNNN. g2 of
+        the bin and of the num_partials segments are collected on the way.
+        """
+        N = self.frame_num
+        partial_len = N // num_partials
+        auto = self.storage == "auto"
 
-        # triu_idx = torch.tril_indices(self.num_frames, self.num_frames)
         for n, _ in enumerate(self.dq_idx):
-            c2 = self.correlate_bin(n)
+            number = f"{self.c2_idx:05d}"
+            form, dense_filter, dtype, scale = FORM_C2, None, None, None
+            if auto and N > self.full_frames:
+                scale = self.bin_scale(n)
+                form, dense_filter, dtype = self.choose_form(n, scale)
+            elif auto:
+                self.candidate_bytes.append([np.nan] * len(CANDIDATES))
+                self.bin_features.append([np.nan] * 3)
+            self.stored_form.append(form)
 
-            g2full = compute_diagonal_average(diag_mat_1d, c2.reshape(-1))
-            self.g2full.append(g2full.float())
+            if form == FORM_C2:
+                c2 = self.correlate_bin(n)
+                g2full = diagonal_means(c2)
+                g2partial = torch.stack([
+                    diagonal_means(c2[sl, sl])
+                    for sl in (slice(k * partial_len, (k + 1) * partial_len) for k in range(num_partials))
+                ])
+                triangle = torch.triu(c2).cpu().numpy()
+                del c2
+                parts = {f"correlation_map/c2_{number}": Stored(triangle, ZSTD) if auto else triangle}
+            else:
+                g2full, g2partial, preview = self.correlate_bin_streamed(n, scale, num_partials)
+                parts = self.raw_payload(n, number, form, dense_filter, dtype)
+                # the upper triangle, as c2 is stored
+                parts[f"preview/c2_{number}"] = Stored(torch.triu(preview).cpu().numpy(), ZSTD)
 
-            g2partial = []
-            for idx in range(num_partials):
-                sl = slice(idx * partial_len, (idx + 1) * partial_len)
-                temp = compute_diagonal_average(diag_mat_1d_par, c2[sl, sl].reshape(-1))
-                g2partial.append(temp)
-            g2partial = torch.stack(g2partial)
-            self.g2partial.append(g2partial.float())
-
-            yield (torch.triu(c2)).cpu().numpy()
+            self.g2full.append(g2full)
+            self.g2partial.append(g2partial)
+            self.c2_idx += 1
+            yield parts
 
 
 if __name__ == "__main__":

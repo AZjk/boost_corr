@@ -86,6 +86,8 @@ default_config = {
     "type": "Multitau",  # "Multitau", "Twotime", or "Both"
     "normalize_frame": True,
     "dq_selection": "all",
+    "c2_storage": "full",
+    "c2_full_frames": 2048,
     "verbose": False,
     "dry_run": False,  # Changed from "dryrun"
     "overwrite": False,
@@ -326,6 +328,26 @@ parser.add_argument(
     type=str,
     default=None,
     help="Path to the metadata file; if not provided, the metadata file will be searched in the raw data directory",
+)
+
+parser.add_argument(
+    "--c2-storage",
+    type=str,
+    choices=["full", "auto"],
+    default=default_config["c2_storage"],
+    help="What Twotime stores of c2. 'full': the upper triangle of every bin. "
+    "'auto' (schema version 2, zstd): the triangle for a run of up to "
+    "--c2-full-frames frames; for a longer one every bin in the smallest of "
+    "the triangle and its photon counts (dense or sparse), with a preview "
+    "of c2 beside the counts. [default: %(default)s]",
+)
+
+parser.add_argument(
+    "--c2-full-frames",
+    type=int,
+    default=default_config["c2_full_frames"],
+    help="With --c2-storage auto, a run of up to this many frames stores "
+    "c2 in full. [default: %(default)s]",
 )
 
 parser.add_argument(

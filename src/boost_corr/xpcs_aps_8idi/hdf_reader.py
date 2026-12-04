@@ -6,7 +6,11 @@ import traceback
 
 logger = logging.getLogger(__name__)
 
+from ..correlator.storage import RowBlocks, Stored
 from .aps_8idi import key as hdf_key
+
+# the groups of the twotime results that hold one item per bin
+TWOTIME_GROUPS = ("correlation_map/", "bins/", "preview/")
 
 
 def put_results_in_hdf5(save_path, result, compression=None):
@@ -57,16 +61,24 @@ def put_results_in_hdf5(save_path, result, compression=None):
                     continue
 
                 # Determine path
-                path = (hdf_key["c2_prefix"] + '/' + key 
-                       if key.startswith('correlation_map/') 
+                path = (hdf_key["c2_prefix"] + '/' + key
+                       if key.startswith(TWOTIME_GROUPS)
                        else hdf_key[key])
+
+                # the attributes of a group
+                if key.endswith("_attrs"):
+                    f.require_group(path).attrs.update(value)
+                    continue
 
                 # Delete existing dataset/group if it exists
                 if path in f:
                     del f[path]
 
+                # an array that says how it is stored
+                if isinstance(value, (Stored, RowBlocks)):
+                    value.write(f, path)
                 # Handle dictionary values
-                if isinstance(value, dict):
+                elif isinstance(value, dict):
                     if value:  # Check if dictionary is not empty
                         group = f.create_group(path)
                         save_dict_to_group(group, value)
