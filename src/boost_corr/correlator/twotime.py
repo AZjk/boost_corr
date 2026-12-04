@@ -66,6 +66,8 @@ SAMPLES = 3
 # the counts of a sample: fewer frames of a bin of many pixels, since
 # compressing more of them only costs time
 RAW_SAMPLE_ELEMENTS = 2**20
+# the same for the rows of c2 of a sample, which have frames elements each
+TRIANGLE_SAMPLE_ELEMENTS = 2**20
 # the counts go to the host this many bytes of int32 at a time
 RAW_BLOCK_BYTES = 2**28
 
@@ -80,6 +82,20 @@ FORCED_FORM = {SPARSE: FORM_RAW_SPARSE, DENSE: FORM_RAW_DENSE}
 CANDIDATES = (FORM_C2, FORM_RAW_DENSE, FORM_RAW_SPARSE)
 # the significant bits of bfloat16
 BFLOAT16_BITS = 8
+
+
+def to_host(tensor, dtype):
+    """
+    A tensor of integers as a host array of dtype. It is narrowed on the
+    device, so that the bytes of dtype cross over and not those of int32 or
+    int64; an unsigned dtype torch does not have takes the signed one of its
+    size, whose bits are the same.
+    """
+    dtype = np.dtype(dtype)
+    wire = {1: torch.uint8 if dtype.kind == "u" else torch.int8, 2: torch.int16,
+            4: torch.int32, 8: torch.int64}[dtype.itemsize]
+    out = tensor.to(wire).cpu().numpy()
+    return out if out.dtype == dtype else out.view(dtype)
 
 
 def cache_dtype(frame_dtype):
@@ -492,6 +508,12 @@ class TwotimeCorrelator(FrameCorrelator):
         from the rows of the samples"""
         N = self.frame_num
         dev = self.device
+        # fewer rows of a long run: a row has N elements. Spread from the
+        # first row to the last, so that half of the sample is above the
+        # diagonal, as half of c2 is
+        count = max(1, min(CHUNK_ROWS, N, TRIANGLE_SAMPLE_ELEMENTS // N))
+        starts = sorted({int(v) for v in np.linspace(0, N - count, len(samples))})
+        samples = [slice(a, a + count) for a in starts]
         rows = [torch.zeros((sl.stop - sl.start, N), dtype=torch.float32, device=dev) for sl in samples]
         for x in self.bin_chunks(n):
             x *= scale[:, None]
@@ -517,7 +539,7 @@ class TwotimeCorrelator(FrameCorrelator):
             block = self.counts_block(slice(sl.start, min(sl.start + rows, sl.stop)), n)
             where = torch.nonzero(block)
             frame, column = where[:, 0].cpu().numpy(), where[:, 1].cpu().numpy()
-            dense = block.cpu().numpy().astype(dtype)
+            dense = to_host(block, dtype)
             size[FORM_RAW_DENSE] += stored_bytes({"dense": (dense, filter_of(dtype))})
             indptr = np.cumsum(np.bincount(frame, minlength=dense.shape[0]))
             size[FORM_RAW_SPARSE] += stored_bytes({
@@ -600,7 +622,7 @@ class TwotimeCorrelator(FrameCorrelator):
         blocks = [slice(a, min(a + step, N)) for a in range(0, N, step)]
         parts = {}
         if form == FORM_RAW_DENSE:
-            dense = (self.counts_block(sl, n).cpu().numpy().astype(dtype) for sl in blocks)
+            dense = (to_host(self.counts_block(sl, n), dtype) for sl in blocks)
             parts[prefix + "dense"] = RowBlocks((N, npix), dtype, dense, filter_of(dtype))
         else:
             indptr = np.zeros(N + 1, dtype=np.int64)
@@ -611,8 +633,8 @@ class TwotimeCorrelator(FrameCorrelator):
                 where = torch.nonzero(block)
                 per_frame = torch.bincount(where[:, 0], minlength=block.shape[0])
                 indptr[sl.start + 1 : sl.stop + 1] = per_frame.cpu().numpy()
-                indices.append(where[:, 1].cpu().numpy().astype(integer_dtype(npix)))
-                data.append(block[where[:, 0], where[:, 1]].cpu().numpy().astype(dtype))
+                indices.append(to_host(where[:, 1], integer_dtype(npix)))
+                data.append(to_host(block[where[:, 0], where[:, 1]], dtype))
             parts[prefix + "indptr"] = Stored(narrow_integers(np.cumsum(indptr)), ZSTD_SHUFFLE)
             parts[prefix + "indices"] = Stored(np.concatenate(indices), ZSTD_SHUFFLE)
             parts[prefix + "data"] = Stored(np.concatenate(data), ZSTD_SHUFFLE)
@@ -694,9 +716,10 @@ class TwotimeCorrelator(FrameCorrelator):
         storage = self.storage
         number = f"{n + 1:05d}"
 
-        form, dtype = FORM_C2, None
+        form, dtype, scale = FORM_C2, None, None
         if storage == AUTO and N > self.full_frames:
-            form, dtype = self.choose_form(n, self.bin_scale(n))
+            scale = self.bin_scale(n)
+            form, dtype = self.choose_form(n, scale)
         elif storage == AUTO:
             self.candidate_bytes.append([np.nan] * len(CANDIDATES))
             self.bin_features.append([np.nan] * 3)
@@ -724,7 +747,8 @@ class TwotimeCorrelator(FrameCorrelator):
                 triangle = Stored(triangle, ZSTD_SHUFFLE, attrs)
             parts = {f"correlation_map/c2_{number}": triangle}
         else:
-            g2full, g2partial, preview = self.correlate_bin_streamed(n, self.bin_scale(n), num_partials)
+            scale = self.bin_scale(n) if scale is None else scale
+            g2full, g2partial, preview = self.correlate_bin_streamed(n, scale, num_partials)
             parts = self.raw_payload(n, number, form, dtype)
             # the upper triangle, as c2 is stored
             parts[f"preview/c2_{number}"] = Stored(torch.triu(preview).cpu().numpy(), ZSTD_SHUFFLE)

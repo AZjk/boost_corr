@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from boost_corr.correlator import TwotimeCorrelator
+from boost_corr.correlator import storage as storage_module
 from boost_corr.correlator import twotime as twotime_module
 from boost_corr.correlator.storage import (
     RowBlocks,
@@ -24,7 +25,7 @@ from boost_corr.correlator.storage import (
     narrow_integers,
     stored_bytes,
 )
-from boost_corr.correlator.twotime import add_diagonal_sums, diagonal_means, frame_blocks
+from boost_corr.correlator.twotime import add_diagonal_sums, diagonal_means, frame_blocks, to_host
 from boost_corr.xpcs_aps_8idi import twotime_result as reader
 from boost_corr.xpcs_aps_8idi.hdf_reader import put_results_in_hdf5
 
@@ -128,6 +129,116 @@ class TestStorage(unittest.TestCase):
             size = f["zstd"].id.get_storage_size()
         # the size from memory is the size in the file
         self.assertEqual(stored_bytes({"a": (data, "zstd")}), size)
+
+
+class TestChunksCompressedHere(unittest.TestCase):
+    """the chunks are compressed outside of HDF5, several at a time: the
+    file must be the one the filters of HDF5 write"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        rng = np.random.default_rng(5)
+        self.arrays = {
+            # 1000 rows: three whole chunks and one of 232 rows
+            "counts_u8": rng.poisson(0.3, (1000, 70)).astype(np.uint8),
+            "counts_u16": rng.poisson(300, (1000, 70)).astype(np.uint16),
+            "c2_f32": rng.normal(1, 0.1, (600, 600)).astype(np.float32),
+            "one_chunk": rng.poisson(2, (100, 30)).astype(np.uint8),
+            # one dimension, more than a chunk of 2**20 elements
+            "indices": rng.integers(0, 4000, 2**20 + 5000).astype(np.uint16),
+        }
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir)
+
+    def write(self, name, without_library=False):
+        fname = os.path.join(self.tmpdir, name)
+        target = storage_module.zstd_library
+        with h5py.File(fname, "w") as f, \
+                patch.object(storage_module, "zstd_library", (lambda: None) if without_library else target):
+            for key, data in self.arrays.items():
+                for filter in ("zstd", "zstd_shuffle"):
+                    Stored(data, filter).write(f, f"{key}/{filter}")
+                blocks = (data[a:a + 512] for a in range(0, data.shape[0], 512))
+                RowBlocks(data.shape, data.dtype, blocks, "zstd_shuffle").write(f, f"{key}/rows")
+        return fname
+
+    def test_the_library_is_there(self):
+        # without it nothing below compares anything
+        self.assertIsNotNone(storage_module.zstd_library())
+
+    def test_same_bytes_as_the_filters_of_hdf5(self):
+        here, hdf5 = self.write("here.h5"), self.write("hdf5.h5", without_library=True)
+        with h5py.File(here, "r") as a, h5py.File(hdf5, "r") as b:
+            for key, data in self.arrays.items():
+                for name in ("zstd", "zstd_shuffle", "rows"):
+                    x, y = a[f"{key}/{name}"], b[f"{key}/{name}"]
+                    with self.subTest(key=key, name=name):
+                        np.testing.assert_array_equal(x[()], data)
+                        np.testing.assert_array_equal(y[()], data)
+                        self.assertEqual((x.chunks, x.dtype, x._filters), (y.chunks, y.dtype, y._filters))
+                        self.assertEqual(x.id.get_num_chunks(), y.id.get_num_chunks())
+                        for n in range(x.id.get_num_chunks()):
+                            offset = x.id.get_chunk_info(n).chunk_offset
+                            mask_x, raw_x = x.id.read_direct_chunk(offset)
+                            mask_y, raw_y = y.id.read_direct_chunk(offset)
+                            self.assertEqual((mask_x, mask_y), (0, 0))
+                            self.assertEqual(raw_x, raw_y)
+                        # the size the choice of a form goes by is the size in the file
+                        if name != "rows":
+                            self.assertEqual(stored_bytes({"a": (data, name)}), x.id.get_storage_size())
+
+    def test_sizes_without_the_library(self):
+        for key, data in self.arrays.items():
+            with patch.object(storage_module, "zstd_library", lambda: None):
+                slow = stored_bytes({"a": (data, "zstd_shuffle")})
+            self.assertEqual(stored_bytes({"a": (data, "zstd_shuffle")}), slow, key)
+
+    def test_rows_that_are_not_whole_chunks(self):
+        # blocks of 100 rows in chunks of 256: HDF5 writes them
+        data = self.arrays["counts_u16"]
+        fname = os.path.join(self.tmpdir, "ragged.h5")
+        with h5py.File(fname, "w") as f:
+            blocks = (data[a:a + 100] for a in range(0, 1000, 100))
+            RowBlocks(data.shape, data.dtype, blocks, "zstd_shuffle").write(f, "rows")
+        with h5py.File(fname, "r") as f:
+            np.testing.assert_array_equal(f["rows"][()], data)
+
+    def test_several_chunks_are_compressed_at_a_time(self):
+        data = np.zeros((256 * 8, 4), dtype=np.uint8)
+        seen = set()
+        encode = storage_module.encode_chunk
+
+        def slow(chunk, filter):
+            import threading
+            import time
+            seen.add(threading.current_thread().name)
+            time.sleep(0.05)
+            return encode(chunk, filter)
+
+        with patch.object(storage_module, "encode_chunk", slow):
+            self.assertEqual(len(list(storage_module.encoded_chunks(data, "zstd"))), 8)
+        if storage_module.COMPRESS_THREADS > 1:
+            self.assertGreater(len(seen), 1)
+
+
+class TestToHost(unittest.TestCase):
+    def test_counts_are_narrowed_on_the_device(self):
+        values = [0, 1, 255, 256, 32767, 32768, 65535]
+        for device in DEVICES:
+            for source in (torch.int32, torch.int64):
+                tensor = torch.tensor(values, dtype=source, device=device)
+                for dtype in (np.uint16, np.uint32, np.int32, np.int64):
+                    with self.subTest(device=device, source=source, dtype=dtype):
+                        out = to_host(tensor, dtype)
+                        self.assertEqual(out.dtype, dtype)
+                        np.testing.assert_array_equal(out, values)
+            small = torch.tensor([0, 7, 255], dtype=torch.int32, device=device)
+            np.testing.assert_array_equal(to_host(small, np.uint8), [0, 7, 255])
+            self.assertEqual(to_host(small, np.uint8).dtype, np.uint8)
+            signed = torch.tensor([-128, -1, 127], dtype=torch.int32, device=device)
+            np.testing.assert_array_equal(to_host(signed, np.int8), [-128, -1, 127])
+            np.testing.assert_array_equal(to_host(signed * 200, np.int16), [-25600, -200, 25400])
 
 
 class TwotimeStorageCase(unittest.TestCase):
@@ -450,6 +561,16 @@ class TestForms(TwotimeStorageCase):
                 with h5py.File(fname, "r") as f:
                     groups = f["/xpcs/twotime/bins/00001/smooth_group"][()]
                     self.assertEqual(sorted(set(groups)), {"dqmap": [1], None: [0]}[smooth])
+
+    def test_fewer_rows_of_c2_are_sized_for_a_long_run(self):
+        # a row of c2 has frames elements: the sample is cut down like the
+        # counts are, and the choice and its estimate stay
+        with patch.object(twotime_module, "TRIANGLE_SAMPLE_ELEMENTS", 40 * self.FRAME_NUM), \
+                patch.object(twotime_module, "stored_bytes", wraps=twotime_module.stored_bytes) as sized:
+            tt, fname = self.correlate(storage="auto", full_frames=64, preview_size=64)
+        rows = [call.args[0]["c2"][0].shape[0] for call in sized.call_args_list if "c2" in call.args[0]]
+        self.assertEqual(rows, [40] * 9)
+        self.check_forms(tt, fname, estimate=0.25)
 
     def test_the_last_block_of_a_preview(self):
         # 25 frames in blocks of 4: the last block is one frame, without a
