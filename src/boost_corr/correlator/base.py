@@ -136,6 +136,15 @@ class FrameCorrelator:
     def process_dataset(self, ds, verbose=True, use_loader=False, num_workers=16):
         process_frames(ds, [self], self.device, verbose, use_loader, num_workers)
 
+    def write_results(self, write, qpm, verbose=False, **opts):
+        """
+        Compute the results and hand each to ``write``, a dict of what goes
+        to the file. A correlator whose results do not fit in memory together
+        computes them one at a time here (TwotimeCorrelator).
+        """
+        for payload in self.get_normalized_payloads(qpm, **opts):
+            write(payload)
+
     def get_scattering(self):
         if self.scattering is None:
             return None

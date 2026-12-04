@@ -178,8 +178,14 @@ class XpcsResult:
 
         if not os.path.isdir(self.output_dir):
             os.makedirs(self.output_dir)
-        append_metadata_qmap(self.fname_temp, self.meta_fname, self.qmap_fname)
-        self.append(self.analysis_config)
+        try:
+            append_metadata_qmap(self.fname_temp, self.meta_fname, self.qmap_fname)
+            self.append(self.analysis_config)
+        except Exception:
+            # __exit__ is not called when __enter__ fails
+            self.success = False
+            self.remove_temporary_files()
+            raise
         return self
 
     def append(self, result_dict):
@@ -227,6 +233,12 @@ class XpcsResult:
         else:
             self.success = True and self.success
 
+    def remove_temporary_files(self):
+        for temp_file in [self.fname_temp, self.G2_fname_temp]:
+            if os.path.exists(temp_file):
+                os.remove(temp_file)
+                logger.info(f"temporary file removed: {temp_file}")
+
     def __exit__(self, exc_type, exc_value, traceback_obj):
         """
         Exit the context manager, finalizing the temporary files. A file whose
@@ -250,10 +262,7 @@ class XpcsResult:
                 raise
 
         # try to clean up regardless of success
-        for temp_file in [self.fname_temp, self.G2_fname_temp]:
-            if os.path.exists(temp_file):
-                os.remove(temp_file)
-                logger.info(f"temporary file removed: {temp_file}")
+        self.remove_temporary_files()
 
         if self.success:
             logger.info(f"result saved: {self.fname}")

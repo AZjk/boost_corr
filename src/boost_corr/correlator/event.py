@@ -192,6 +192,11 @@ class EventCorrelator:
             "intensity_vs_time": np.vstack([np.arange(n_time_bins), it_sum]),
         }
 
+    def write_results(self, write, qpm, verbose=False, **opts):
+        """Hand every result, a dict of what goes to the file, to ``write``."""
+        for payload in self.get_normalized_payloads(qpm, **opts):
+            write(payload)
+
     def get_normalized_payloads(self, qpm, skip_scattering=False, **kwargs):
         payloads = []
         table = self._table

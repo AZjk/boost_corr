@@ -166,9 +166,8 @@ class TwotimeStorageCase(unittest.TestCase):
         fname = os.path.join(self.tmpdir, name)
         if os.path.exists(fname):
             os.remove(fname)
-        _, payloads = tt.get_results()
-        for payload in payloads:
-            put_results_in_hdf5(fname, payload)
+        # every bin goes to the file before the next one is computed
+        tt.write_results(lambda payload: put_results_in_hdf5(fname, payload))
         return tt, fname
 
     def reference(self, smooth="sqmap", counts=None):
@@ -505,6 +504,99 @@ class TestForms(TwotimeStorageCase):
     def test_unknown_storage(self):
         with self.assertRaisesRegex(ValueError, "storage must be"):
             TwotimeCorrelator(self.qinfo, 16, det_size=(1, sum(self.SIZES)), storage="best")
+
+
+class TestWriteResults(TwotimeStorageCase):
+    """the loop over the bins: one bin is computed, handed over, then the next"""
+
+    def run_correlator(self, **kwargs):
+        frames = torch.as_tensor(self.counts).to(torch.uint8)
+        tt = TwotimeCorrelator(self.qinfo, self.FRAME_NUM, det_size=(1, self.counts.shape[1]),
+                               **kwargs)
+        tt.process(frames)
+        tt.post_process(smooth_method="sqmap")
+        return tt
+
+    def test_a_bin_is_written_before_the_next_is_computed(self):
+        for storage in ("upper-triangle", "sparse", "auto"):
+            with self.subTest(storage=storage):
+                tt = self.run_correlator(storage=storage, full_frames=64, preview_size=64)
+                events = []
+                compute = tt.bin_results
+
+                def bin_results(n, *args, compute=compute):
+                    events.append(("compute", n))
+                    return compute(n, *args)
+
+                def write(payload):
+                    events.append(("write", "c2_g2" if "c2_g2" in payload else "bin"))
+
+                with patch.object(tt, "bin_results", bin_results):
+                    tt.write_results(write)
+                self.assertEqual([e[0] for e in events],
+                                 ["compute", "write"] * 3 + ["write"])
+                self.assertEqual([e[1] for e in events if e[0] == "compute"], [0, 1, 2])
+                # the summary is last
+                self.assertEqual(events[-1], ("write", "c2_g2"))
+
+    def test_get_results_is_the_same_in_a_list(self):
+        tt = self.run_correlator()
+        written = []
+        tt.write_results(written.append)
+        scattering, results = tt.get_results()
+        self.assertIsNotNone(scattering)
+        self.assertEqual(len(results), 4)
+        for a, b in zip(written, results):
+            self.assertEqual(sorted(a), sorted(b))
+        np.testing.assert_array_equal(written[0]["correlation_map/c2_00001"],
+                                      results[0]["correlation_map/c2_00001"])
+        np.testing.assert_array_equal(written[-1]["c2_g2"], results[-1]["c2_g2"])
+        # called twice, and nothing of the first call is left in the second
+        self.assertEqual(results[-1]["c2_g2"].shape, (self.FRAME_NUM, 3))
+        self.assertEqual(len(tt.stored_form), 3)
+
+    def test_progress_bar_when_verbose(self):
+        tt = self.run_correlator()
+        for verbose, bars in ((True, 1), (False, 1)):
+            with self.subTest(verbose=verbose), \
+                    patch.object(twotime_module, "tqdm", wraps=twotime_module.tqdm) as bar:
+                tt.write_results(lambda payload: None, verbose=verbose)
+                self.assertEqual(bar.call_count, bars)
+                self.assertEqual(bar.call_args.kwargs["disable"], not verbose)
+                self.assertEqual(len(bar.call_args.args[0]), 3)
+
+    def test_scattering_goes_first_when_there_is_a_qmap(self):
+        tt = self.run_correlator()
+
+        class Qmap:
+            def normalize_scattering(self, scattering):
+                return {"saxs_2d": scattering["saxs_2d"]}
+
+        for skip, first in ((False, "saxs_2d"), (True, "correlation_map/c2_00001")):
+            with self.subTest(skip_scattering=skip):
+                written = []
+                tt.write_results(written.append, Qmap(), skip_scattering=skip)
+                self.assertEqual(sorted(written[0])[0], first)
+                self.assertEqual(len(written), 5 - skip)
+
+    def test_summary_needs_every_bin(self):
+        tt = self.run_correlator()
+        tt.bin_results(0)
+        with self.assertRaisesRegex(RuntimeError, "1 of 3 bins are computed"):
+            tt.summary()
+
+    def test_a_failure_of_the_writer_stops_the_loop(self):
+        tt = self.run_correlator()
+        written = []
+
+        def write(payload):
+            written.append(payload)
+            raise OSError("disk full")
+
+        with self.assertRaisesRegex(OSError, "disk full"):
+            tt.write_results(write)
+        self.assertEqual(len(written), 1)
+        self.assertEqual(len(tt.g2full), 1)
 
 
 class TestFiltersUnderPluginPath(unittest.TestCase):

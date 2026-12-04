@@ -345,12 +345,20 @@ for n in range(frame_num):
     tc.process(frame)
 
 # Get results: one c2 map per dynamic q bin, then the g2 of all the bins.
-# The maps are computed one at a time, while the loop runs.
+# write_results computes one bin at a time and hands it to the function it
+# is given before it computes the next, so a long run needs the memory of
+# one map only.
 tc.post_process(smooth_method='sqmap')
-scattering, c2_maps = tc.get_results()
-for item in c2_maps:
+
+def show(item):
     for key, value in item.items():
         print(key, np.shape(value))
+
+tc.write_results(show, verbose=True)  # verbose: a progress bar over the bins
+scattering = tc.get_scattering()
+
+# for a short run: every map at once, in a list
+scattering, c2_maps = tc.get_results()
 ```
 
 #### Using with Real XPCS Data

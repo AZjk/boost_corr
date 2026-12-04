@@ -18,6 +18,7 @@ import hdf5plugin
 import numpy as np
 
 from boost_corr.correlator import TwotimeCorrelator
+from boost_corr.xpcs_aps_8idi import exceptions as exc
 from boost_corr.xpcs_aps_8idi import twotime_result
 from boost_corr.xpcs_aps_8idi.correlation import common, solve_correlation
 from boost_corr.xpcs_aps_8idi.xpcs_qpartitionmap import XpcsQPartitionMap
@@ -366,8 +367,50 @@ class TestSolveCorrelation(unittest.TestCase):
                             meta_fname=self.meta, output=output, gpu_id=-1,
                             num_loaders=2, crop_ratio_threshold=1.0, **kwargs)
                 self.assertIn("out of memory", repr(caught.exception.__cause__))
+                # it failed computing, not saving
+                self.assertIsInstance(caught.exception, exc.PostProcessingError)
                 # neither the result file nor its temporary file is left
                 self.assertEqual(os.listdir(output), [])
+
+    def test_failure_while_a_result_is_written(self):
+        # the appends are: the config (when the file is opened), the
+        # scattering, the three bins, the summary
+        append = common.XpcsResult.append
+        for failing in (1, 4):
+            with self.subTest(failing_append=failing):
+                output = tempfile.mkdtemp(dir=self.tmpdir)
+                calls = []
+
+                def fail(result_file, payload, failing=failing, calls=calls):
+                    calls.append(payload)
+                    if len(calls) == failing:
+                        raise OSError("disk full")
+                    return append(result_file, payload)
+
+                with patch.object(common.XpcsResult, "append", fail):
+                    with self.assertRaises(exc.ResultSavingError) as caught:
+                        solve_correlation(
+                            analysis_type="Twotime", qmap=self.qmap, raw=[self.raw],
+                            meta_fname=self.meta, output=output, gpu_id=-1, num_loaders=2,
+                            crop_ratio_threshold=1.0)
+                self.assertIn("disk full", repr(caught.exception.__cause__))
+                # nothing was computed after the write that failed
+                self.assertEqual(len(calls), failing)
+                self.assertEqual(os.listdir(output), [])
+
+    def test_twotime_time_is_logged_where_it_is_spent(self):
+        # c2 is computed while the bins are written: that time is the time of
+        # the results, not of a "normalization" that took none
+        output = tempfile.mkdtemp(dir=self.tmpdir)
+        with self.assertLogs("boost_corr", "INFO") as cm:
+            solve_correlation(
+                analysis_type="Both", qmap=self.qmap, raw=[self.raw],
+                meta_fname=self.meta, output=output, gpu_id=-1, num_loaders=2,
+                crop_ratio_threshold=1.0, verbose=True)
+        text = "\n".join(cm.output)
+        self.assertRegex(text, r"multitau results: \d+\.\d+s")
+        self.assertRegex(text, r"twotime results: \d+\.\d+s")
+        self.assertNotIn("normalization:", text)
 
     def test_partial_g2_of_a_reused_correlator(self):
         # the correlator of a segment is reset and used for the next one;

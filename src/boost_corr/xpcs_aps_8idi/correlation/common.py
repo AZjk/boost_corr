@@ -1,6 +1,5 @@
 """Correlation solver and helpers for APS 8-ID-I XPCS data."""
 
-import itertools
 import logging
 import time
 from datetime import datetime
@@ -137,23 +136,37 @@ def run_correlation(
     )
 
 
-def normalize_results(correlator, qpm, **opts):
-    """Return an iterable of normalized payload dicts, dispatched on the correlator."""
+def write_results(correlator, qpm, write, label, verbose=False, **opts):
+    """
+    Let a correlator compute its results and hand each to ``write`` as it
+    comes; twotime computes c2 of a bin and writes it before the next one.
+    """
     t_start = time.perf_counter()
     try:
-        payloads = correlator.get_normalized_payloads(qpm, **opts)
+        correlator.write_results(write, qpm, verbose=verbose, **opts)
+    except exc.ResultSavingError:
+        raise
     except Exception as e:
         raise exc.PostProcessingError from e
-    logger.info(f"normalization: {time.perf_counter() - t_start:.3f}s")
-    return payloads
+    logger.info(f"{label} results: {time.perf_counter() - t_start:.3f}s")
 
 
-def save_result(result_kwargs, payloads, label, post_save=None, t_start=None):
-    """Write all payloads to a result file. post_save runs after appending, before close."""
+def save_result(result_kwargs, produce, label, post_save=None, t_start=None):
+    """
+    Open the result file and call ``produce(write)``, which computes the
+    results and writes each with ``write``. post_save runs after the last
+    one, before the file is closed. A failure leaves no file.
+    """
     try:
         with XpcsResult(**result_kwargs) as result_file:
-            for payload in payloads:
-                result_file.append(payload)
+
+            def write(payload):
+                try:
+                    result_file.append(payload)
+                except Exception as e:
+                    raise exc.ResultSavingError from e
+
+            produce(write)
             if post_save is not None:
                 post_save(result_file)
         elapsed = (
@@ -161,6 +174,8 @@ def save_result(result_kwargs, payloads, label, post_save=None, t_start=None):
         )
         logger.info(f"{label} analysis finished{elapsed}")
         return result_file.fname
+    except (exc.PostProcessingError, exc.ResultSavingError):
+        raise
     except Exception as e:
         raise exc.ResultSavingError from e
 
@@ -222,13 +237,12 @@ def run_jobs(
                 num_loaders,
                 post_kwargs=[a["correlation_post_kwargs"] for a in analyses],
             )
-            # twotime computes its payloads while they are written
-            payloads = itertools.chain.from_iterable(
-                [
-                    normalize_results(correlator, qpm, **a["normalize_opts"])
-                    for correlator, a in zip(correlators, analyses)
-                ]
-            )
+
+            def produce(write, correlators=correlators):
+                for correlator, a in zip(correlators, analyses):
+                    write_results(
+                        correlator, qpm, write, a["label"], verbose, **a["normalize_opts"]
+                    )
 
             result_kwargs = {
                 "raw_fname": raw_fname,
@@ -239,6 +253,9 @@ def run_jobs(
             }
 
             if not save_results and single_job:
+                # every result in memory at once
+                payloads = []
+                produce(payloads.append)
                 correlators = None  # release VRAM before finally flushes cache
                 return result_kwargs, payloads
 
@@ -249,7 +266,7 @@ def run_jobs(
 
             fname = save_result(
                 result_kwargs,
-                payloads,
+                produce,
                 label=label,
                 post_save=post_save,
                 t_start=t_job_start,

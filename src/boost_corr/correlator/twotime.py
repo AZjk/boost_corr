@@ -33,6 +33,7 @@ import math
 
 import numpy as np
 import torch
+from tqdm import tqdm
 
 from .. import __version__
 from .base import FrameCorrelator
@@ -205,13 +206,16 @@ class TwotimeCorrelator(FrameCorrelator):
         self.clear_results()
 
     def clear_results(self):
-        self.g2full = []
-        self.g2partial = []
         # set by post_process; the frames are not smoothed without it
         self.smooth_method = None
-        self.c2_idx = 1
-        # per bin, with storage "auto"
+        self.clear_bins()
+
+    def clear_bins(self):
+        """what bin_results keeps of every bin, for summary()"""
+        self.g2full = []
+        self.g2partial = []
         self.stored_form = []
+        # with storage "auto"
         self.candidate_bytes = []
         self.bin_features = []
 
@@ -316,8 +320,6 @@ class TwotimeCorrelator(FrameCorrelator):
             sz = x.shape[0]
             self.cache[self.cache_ptr : self.cache_ptr + sz] = x
             self.cache_ptr += sz
-            # if self.cache_ptr == self.num_frames:
-            #     self.calc_normal_twotime()
         elif self.method == "window":
             self.process_window(x)
 
@@ -652,29 +654,99 @@ class TwotimeCorrelator(FrameCorrelator):
         self.smooth_method = smooth_method
 
     def get_results(self, **kwargs):
-        return self.get_scattering(), self.get_twotime_generator(**kwargs)
-
-    def get_normalized_payloads(self, qpm, skip_scattering=False, **kwargs):
-        """Yield normalized payload dicts ready to write (lazy: c2 computed during iteration)."""
-        raw_scattering, twotime_gen = self.get_results()
-        if not skip_scattering and raw_scattering is not None:
-            yield qpm.normalize_scattering(raw_scattering)
-        yield from twotime_gen
-
-    def get_twotime_generator(self, **kwargs):
         """
-        One dict per dynamic q bin with what goes to the file for it,
-        computed when it is asked for, then one with g2 of the bins, the bins
-        processed, the schema version and, from version 2, how every bin is
-        stored.
+        The scattering, and what write_results hands out, in a list: every
+        bin at once, which a long run has no memory for. Pass write_results a
+        function that stores a bin instead.
         """
-        yield from self.calc_normal_twotime(**kwargs)
+        results = []
+        self.write_results(results.append, **kwargs)
+        return self.get_scattering(), results
 
-        self.g2full = torch.stack(self.g2full).swapaxes(0, 1)
-        self.g2partial = torch.stack(self.g2partial).permute(2, 1, 0)
+    def write_results(self, write, qpm=None, skip_scattering=False, verbose=False, num_partials=5):
+        """
+        Compute the results and hand each to ``write`` as soon as it is
+        there, a dict of what goes to the file: the scattering normalized by
+        qpm (when there is one), every dynamic q bin in turn, then g2 of the
+        bins with how they are stored. One bin is in memory at a time.
+        verbose: a progress bar over the bins.
+        """
+        scattering = self.get_scattering()
+        if qpm is not None and not skip_scattering and scattering is not None:
+            write(qpm.normalize_scattering(scattering))
+
+        self.clear_bins()
+        bins = range(len(self.dq_idx))
+        for n in tqdm(bins, desc="twotime", disable=not verbose):
+            write(self.bin_results(n, num_partials))
+        write(self.summary())
+
+    def bin_results(self, n, num_partials=5):
+        """
+        What goes to the file for dynamic q bin n, by its key: the upper
+        triangle of c2 under correlation_map/c2_NNNNN, or the counts under
+        bins/NNNNN/ with a preview under preview/c2_NNNNN. g2 of the bin and
+        of the num_partials segments are kept for summary(). write_results
+        calls it for every bin, in order.
+        """
+        N = self.frame_num
+        partial_len = N // num_partials
+        storage = self.storage
+        number = f"{n + 1:05d}"
+
+        form, dtype = FORM_C2, None
+        if storage == AUTO and N > self.full_frames:
+            form, dtype = self.choose_form(n, self.bin_scale(n))
+        elif storage == AUTO:
+            self.candidate_bytes.append([np.nan] * len(CANDIDATES))
+            self.bin_features.append([np.nan] * 3)
+        elif storage in FORCED_FORM:
+            form, dtype = FORCED_FORM[storage], self.counts_dtype(n)[0]
+        self.stored_form.append(form)
+
+        if form == FORM_C2:
+            c2 = self.correlate_bin(n)
+            # g2 from c2 as it was computed, whatever is stored of it
+            g2full = diagonal_means(c2)
+            g2partial = torch.stack([
+                diagonal_means(c2[sl, sl])
+                for sl in (slice(k * partial_len, (k + 1) * partial_len) for k in range(num_partials))
+            ])
+            # the file has zeros below the diagonal
+            c2.triu_()
+            attrs = None
+            if storage == UPPER_TRIANGLE_BFLOAT16:
+                c2 = c2.to(torch.bfloat16).to(torch.float32)
+                attrs = {"significant_bits": BFLOAT16_BITS}
+            triangle = c2.cpu().numpy()
+            del c2
+            if storage != UPPER_TRIANGLE:
+                triangle = Stored(triangle, ZSTD_SHUFFLE, attrs)
+            parts = {f"correlation_map/c2_{number}": triangle}
+        else:
+            g2full, g2partial, preview = self.correlate_bin_streamed(n, self.bin_scale(n), num_partials)
+            parts = self.raw_payload(n, number, form, dtype)
+            # the upper triangle, as c2 is stored
+            parts[f"preview/c2_{number}"] = Stored(torch.triu(preview).cpu().numpy(), ZSTD_SHUFFLE)
+
+        self.g2full.append(g2full)
+        self.g2partial.append(g2partial)
+        return parts
+
+    def summary(self):
+        """
+        What goes to the file once every bin is done: g2 of the bins, the
+        bins processed, the schema version and, from version 2, how every
+        bin is stored.
+        """
+        if len(self.g2full) != len(self.dq_idx):
+            raise RuntimeError(
+                f"{len(self.g2full)} of {len(self.dq_idx)} bins are computed: "
+                "bin_results comes first, for every bin"
+            )
         results = {
-            "c2_g2": self.g2full,
-            "c2_g2_segments": self.g2partial,
+            "c2_g2": torch.stack(self.g2full).swapaxes(0, 1).cpu().numpy(),
+            "c2_g2_segments": torch.stack(self.g2partial).permute(2, 1, 0).cpu().numpy(),
             "processed_bins": self.dq_idx,
             "twotime_attrs": {
                 "schema_version": SCHEMA_VERSION[self.storage],
@@ -692,65 +764,7 @@ class TwotimeCorrelator(FrameCorrelator):
             results["c2_nonzero_fraction"] = features[:, 0]
             results["c2_mean_count"] = features[:, 1]
             results["c2_max_count"] = features[:, 2]
-
-        for k, v in results.items():
-            if isinstance(v, torch.Tensor):
-                results[k] = v.cpu().numpy()
-        yield results
-
-    def calc_normal_twotime(self, num_partials=5):
-        """
-        What goes to the file for every dynamic q bin in turn, by its key:
-        the upper triangle of c2 under correlation_map/c2_NNNNN, or the
-        counts under bins/NNNNN/ with a preview under preview/c2_NNNNN. g2 of
-        the bin and of the num_partials segments are collected on the way.
-        """
-        N = self.frame_num
-        partial_len = N // num_partials
-        storage = self.storage
-
-        for n, _ in enumerate(self.dq_idx):
-            number = f"{self.c2_idx:05d}"
-            form, dtype = FORM_C2, None
-            if storage == AUTO and N > self.full_frames:
-                form, dtype = self.choose_form(n, self.bin_scale(n))
-            elif storage == AUTO:
-                self.candidate_bytes.append([np.nan] * len(CANDIDATES))
-                self.bin_features.append([np.nan] * 3)
-            elif storage in FORCED_FORM:
-                form, dtype = FORCED_FORM[storage], self.counts_dtype(n)[0]
-            self.stored_form.append(form)
-
-            if form == FORM_C2:
-                c2 = self.correlate_bin(n)
-                # g2 from c2 as it was computed, whatever is stored of it
-                g2full = diagonal_means(c2)
-                g2partial = torch.stack([
-                    diagonal_means(c2[sl, sl])
-                    for sl in (slice(k * partial_len, (k + 1) * partial_len) for k in range(num_partials))
-                ])
-                # the file has zeros below the diagonal
-                c2.triu_()
-                attrs = None
-                if storage == UPPER_TRIANGLE_BFLOAT16:
-                    c2 = c2.to(torch.bfloat16).to(torch.float32)
-                    attrs = {"significant_bits": BFLOAT16_BITS}
-                triangle = c2.cpu().numpy()
-                del c2
-                if storage != UPPER_TRIANGLE:
-                    triangle = Stored(triangle, ZSTD_SHUFFLE, attrs)
-                parts = {f"correlation_map/c2_{number}": triangle}
-            else:
-                g2full, g2partial, preview = self.correlate_bin_streamed(n, self.bin_scale(n), num_partials)
-                parts = self.raw_payload(n, number, form, dtype)
-                # the upper triangle, as c2 is stored
-                parts[f"preview/c2_{number}"] = Stored(torch.triu(preview).cpu().numpy(), ZSTD_SHUFFLE)
-
-            self.g2full.append(g2full)
-            self.g2partial.append(g2partial)
-            self.c2_idx += 1
-            yield parts
-
+        return results
 
 if __name__ == "__main__":
     pass

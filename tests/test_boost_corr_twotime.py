@@ -34,9 +34,8 @@ def run_and_get_result(frame_num=512, device='cpu', smooth_method='sqmap'):
         x = torch.ones(det_size, device=device).reshape(-1, num_elm)
         tt.process(x)
     tt.post_process(smooth_method=smooth_method)
-    result_saxs, twotime_generator = tt.get_results()
-    # the c2 maps are computed while the generator is consumed
-    result_twotime = list(twotime_generator)
+    # one dict per bin, then the summary
+    result_saxs, result_twotime = tt.get_results()
     return result_saxs, result_twotime
 
 
