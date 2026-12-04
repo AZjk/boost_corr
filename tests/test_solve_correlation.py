@@ -324,6 +324,25 @@ class TestSolveCorrelation(unittest.TestCase):
         for n, (a, b) in enumerate(zip(auto, full)):
             self.check_stored(a, b, begin=n * FRAME_NUM // 2)
 
+    def test_failure_while_the_results_are_computed(self):
+        # c2 of a bin is computed when it is written. A failure there (out of
+        # memory, a filter that cannot write) was swallowed by the result
+        # file, and a file without two-time results was reported as saved
+        for kwargs in (dict(), dict(c2_storage="auto", c2_full_frames=32)):
+            with self.subTest(**kwargs):
+                output = tempfile.mkdtemp(dir=self.tmpdir)
+                method = "correlate_bin_streamed" if kwargs else "correlate_bin"
+                with patch.object(TwotimeCorrelator, method,
+                                  side_effect=RuntimeError("out of memory")):
+                    with self.assertRaises(Exception) as caught:
+                        solve_correlation(
+                            analysis_type="Twotime", qmap=self.qmap, raw=[self.raw],
+                            meta_fname=self.meta, output=output, gpu_id=-1,
+                            num_loaders=2, crop_ratio_threshold=1.0, **kwargs)
+                self.assertIn("out of memory", repr(caught.exception.__cause__))
+                # neither the result file nor its temporary file is left
+                self.assertEqual(os.listdir(output), [])
+
     def test_partial_g2_of_a_reused_correlator(self):
         # the correlator of a segment is reset and used for the next one;
         # nothing of the first segment may be left in the partial g2

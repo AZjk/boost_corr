@@ -229,8 +229,14 @@ class XpcsResult:
 
     def __exit__(self, exc_type, exc_value, traceback_obj):
         """
-        Exit the context manager, finalizing the temporary files.
+        Exit the context manager, finalizing the temporary files. A file whose
+        results did not all arrive is not kept: an exception raised while the
+        results were computed (they are computed as they are appended) is as
+        much a failure as one raised by append, and is passed on.
         """
+        if exc_type is not None:
+            self.success = False
+
         if self.success:
             try:
                 if os.path.isfile(self.fname_temp):
@@ -253,7 +259,8 @@ class XpcsResult:
             logger.info(f"result saved: {self.fname}")
         else:
             logger.error(f"result not saved: {self.fname}")
-        return self.success
+        # never suppress the exception of the with block
+        return False
 
 
 if __name__ == "__main__":
