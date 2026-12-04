@@ -61,6 +61,12 @@ PREVIEW_SIZE = 1024
 GRAM_FRAMES = 32768
 # rows of c2 whose diagonals are summed at a time
 DIAGONAL_ROWS = 1024
+# the pixels of a bin are transformed along time this many bytes of spectrum
+# (complex128) at a time, for g2 of a bin whose c2 is not formed
+FFT_BYTES = 2**29
+# a sum of a diagonal below this share of the sum of the main one is the
+# rounding of the transform, and is zero
+FFT_ZERO = 1e-12
 # the samples a form is sized from: this many, of CHUNK_ROWS frames each
 SAMPLES = 3
 # the counts of a sample: fewer frames of a bin of many pixels, since
@@ -132,6 +138,51 @@ def diagonal_means(c2):
     for r0 in range(0, N, DIAGONAL_ROWS):
         add_diagonal_sums(total, c2[r0 : r0 + DIAGONAL_ROWS, r0:])
     return (total / (N - torch.arange(N, device=c2.device))).float()
+
+
+def fft_size(n):
+    """the first size from n on without a prime factor above 7, which is
+    fast to transform"""
+    n = max(1, int(n))
+    while True:
+        m = n
+        for p in (2, 3, 5, 7):
+            while m % p == 0:
+                m //= p
+        if m == 1:
+            return n
+        n += 1
+
+
+def add_power(power, x, size):
+    """
+    Add the power spectrum of the series of x, (pixels, ..., frames) float64
+    with the time last, summed over the pixels, to power, (..., size // 2 +
+    1); the series are padded with zeros to size. See lag_sums.
+    """
+    spectrum = torch.fft.rfft(x, n=size, dim=-1)
+    # |F|^2 without another array: the real and the imaginary parts, squared
+    power += torch.view_as_real(spectrum).square_().sum(dim=(0, -1))
+
+
+def lag_sums(power, size, count):
+    """
+    sum_t sum_p x(t, p) x(t + lag, p) for the lags 0 to count - 1, from the
+    power spectrum add_power has summed: the autocorrelation of every pixel
+    along time is the inverse transform of its power spectrum, and the sum
+    over the pixels can be taken before the inverse. With size >= 2 * frames
+    - 1 no lag wraps around. This is the sum of the diagonal ``lag`` of
+    c2 = x x^T, at frames * log(frames) per pixel and not frames squared.
+
+    All the lags come from one transform, so each has the rounding of the
+    largest, lag 0: in float64 that is 1e-15 of it, while in float32 it
+    would be several percent of the last lags, which are sums of a few
+    terms. A sum that is zero comes out as that rounding, and is set to zero.
+    """
+    sums = torch.fft.irfft(power, n=size, dim=-1)[..., :count]
+    if count > 0:
+        sums[sums.abs() < FFT_ZERO * sums[..., :1].abs()] = 0
+    return sums
 
 
 def frame_blocks(frame_num, size):
@@ -430,21 +481,21 @@ class TwotimeCorrelator(FrameCorrelator):
 
     def correlate_bin_streamed(self, n, scale, num_partials=5):
         """
-        g2 of dq bin n, g2 of the segments and the preview, without c2: the
-        product of a block of rows with the rows from it on gives its
-        diagonal sums and is dropped, and the block averages of c2 are the
-        product of the block averages of the frames. The device holds a block
-        of rows of c2 at a time, not frames squared.
+        g2 of dq bin n, g2 of the segments and the preview, without c2. The
+        sums of the diagonals of c2 are the autocorrelations of the pixels
+        along time, summed over the pixels (lag_sums): a transform of every
+        pixel, not a product of every pair of frames. The block averages of
+        c2 are the product of the block averages of the frames.
         """
         N = self.frame_num
         dev = self.device
         partial_len = N // num_partials
-        # ranges of rows that end where a segment does: (begin, end, segment)
-        ranges = [(k * partial_len, (k + 1) * partial_len, k) for k in range(num_partials)]
-        if num_partials * partial_len < N:
-            ranges.append((num_partials * partial_len, N, None))
-        total = torch.zeros(N, dtype=torch.float64, device=dev)
-        partial = torch.zeros((num_partials, partial_len), dtype=torch.float64, device=dev)
+        size = fft_size(2 * N - 1)
+        part_size = fft_size(2 * partial_len - 1)
+        power = torch.zeros(size // 2 + 1, dtype=torch.float64, device=dev)
+        part_power = torch.zeros((num_partials, part_size // 2 + 1), dtype=torch.float64, device=dev)
+        # the pixels transformed at a time
+        columns = max(1, FFT_BYTES // (16 * (size // 2 + 1)))
 
         lengths = torch.as_tensor(np.diff(self.preview_edges), device=dev)
         M = lengths.numel()
@@ -454,14 +505,15 @@ class TwotimeCorrelator(FrameCorrelator):
 
         for x in self.bin_chunks(n):
             x *= scale[:, None]
-            for begin, end, segment in ranges:
-                for r0 in range(begin, end, DIAGONAL_ROWS):
-                    r1 = min(r0 + DIAGONAL_ROWS, end)
-                    upper = x[r0:r1] @ x[r0:].T
-                    add_diagonal_sums(total, upper)
-                    if segment is not None:
-                        add_diagonal_sums(partial[segment], upper[:, : end - r0])
-                    del upper
+            for c0 in range(0, x.shape[1], columns):
+                # a series per row: the transform runs along the memory
+                piece = x[:, c0 : c0 + columns].T.double().contiguous()
+                add_power(power, piece, size)
+                if partial_len:
+                    # the segments of every pixel, transformed together
+                    segments = piece[:, : num_partials * partial_len]
+                    add_power(part_power, segments.reshape(-1, num_partials, partial_len), part_size)
+                del piece
             means = torch.zeros((M, x.shape[1]), dtype=torch.float32, device=dev)
             means.index_add_(0, block_of_frame, x)
             means /= lengths[:, None]
@@ -469,16 +521,18 @@ class TwotimeCorrelator(FrameCorrelator):
             # c2(t, t) of every frame; x is not used after this
             self_term += x.square_().sum(dim=1)
 
+        total = lag_sums(power, size, N)
+        partial = lag_sums(part_power, part_size, partial_len)
         g2 = (total / (N - torch.arange(N, device=dev))).float()
         g2partial = (partial / (partial_len - torch.arange(partial_len, device=dev))).float()
 
         # a block on the diagonal without its t1 = t2 elements, which have
         # the shot noise on top of the correlation
-        size = lengths.double()
+        frames = lengths.double()
         block_self = torch.zeros(M, dtype=torch.float64, device=dev)
         block_self.index_add_(0, block_of_frame, self_term)
-        pairs = size * size - size
-        diagonal = (preview.diagonal().double() * size * size - block_self) / pairs.clamp(min=1)
+        pairs = frames * frames - frames
+        diagonal = (preview.diagonal().double() * frames * frames - block_self) / pairs.clamp(min=1)
         preview.diagonal().copy_(diagonal)
         # a block of one frame has no pair: the value next to it
         for m in torch.nonzero(pairs == 0).reshape(-1).tolist():

@@ -25,7 +25,15 @@ from boost_corr.correlator.storage import (
     narrow_integers,
     stored_bytes,
 )
-from boost_corr.correlator.twotime import add_diagonal_sums, diagonal_means, frame_blocks, to_host
+from boost_corr.correlator.twotime import (
+    add_diagonal_sums,
+    add_power,
+    diagonal_means,
+    fft_size,
+    frame_blocks,
+    lag_sums,
+    to_host,
+)
 from boost_corr.xpcs_aps_8idi import twotime_result as reader
 from boost_corr.xpcs_aps_8idi.hdf_reader import put_results_in_hdf5
 
@@ -220,6 +228,65 @@ class TestChunksCompressedHere(unittest.TestCase):
             self.assertEqual(len(list(storage_module.encoded_chunks(data, "zstd"))), 8)
         if storage_module.COMPRESS_THREADS > 1:
             self.assertGreater(len(seen), 1)
+
+
+class TestLagSums(unittest.TestCase):
+    """the sums of the diagonals of c2 = x x^T from a transform of every
+    pixel along time, against the sums themselves"""
+
+    @staticmethod
+    def direct(x):
+        c2 = x @ x.T
+        return np.array([np.trace(c2, offset=k) for k in range(x.shape[0])])
+
+    def sums(self, x, device="cpu", pieces=1):
+        N = x.shape[0]
+        size = fft_size(2 * N - 1)
+        power = torch.zeros(size // 2 + 1, dtype=torch.float64, device=device)
+        for columns in np.array_split(np.arange(x.shape[1]), pieces):
+            add_power(power, torch.tensor(x[:, columns].T.copy(), dtype=torch.float64, device=device), size)
+        return lag_sums(power, size, N).cpu().numpy()
+
+    def test_fft_size(self):
+        self.assertEqual([fft_size(n) for n in (-1, 0, 1, 2, 11, 13, 17, 97, 1199, 19999)],
+                         [1, 1, 1, 2, 12, 14, 18, 98, 1200, 20000])
+
+    def test_every_lag_of_a_dense_series(self):
+        rng = np.random.default_rng(3)
+        for frames in (1, 2, 5, 96, 601):
+            x = rng.poisson(3.0, (frames, 37)).astype(np.float64)
+            for device in DEVICES:
+                with self.subTest(frames=frames, device=device):
+                    np.testing.assert_allclose(self.sums(x, device, pieces=3), self.direct(x),
+                                               rtol=1e-11)
+
+    def test_the_last_lags_next_to_a_large_lag_0(self):
+        # few photons: lag 0 is the sum of the squares, 1e4 times the last
+        # lag, which is a single product per pixel. In float32 the transform
+        # would be off by percents there
+        rng = np.random.default_rng(4)
+        x = rng.poisson(0.05, (4000, 300)).astype(np.float64) * 20.0
+        x[:, 0] = 1.0  # a pixel that is never zero: no lag is empty
+        ref = self.direct(x)
+        self.assertGreater(ref[0] / ref[-1], 1e4)
+        for device in DEVICES:
+            np.testing.assert_allclose(self.sums(x, device), ref, rtol=1e-9)
+
+    def test_an_empty_lag_is_zero(self):
+        # photons in the first and in the last frames only: no pair of
+        # frames 100 to 899 apart has a product
+        x = np.zeros((1000, 5))
+        x[:100] = 2.0
+        x[900:] = 3.0
+        ref = self.direct(x)
+        self.assertTrue(np.all(ref[100:800] == 0))
+        for device in DEVICES:
+            got = self.sums(x, device)
+            np.testing.assert_array_equal(got[100:800], 0)
+            np.testing.assert_allclose(got, ref, rtol=1e-11)
+
+    def test_a_series_without_a_photon(self):
+        np.testing.assert_array_equal(self.sums(np.zeros((50, 4))), 0)
 
 
 class TestToHost(unittest.TestCase):
@@ -699,6 +766,47 @@ class TestWriteResults(TwotimeStorageCase):
                 tt.write_results(written.append, Qmap(), skip_scattering=skip)
                 self.assertEqual(sorted(written[0])[0], first)
                 self.assertEqual(len(written), 5 - skip)
+
+    def test_g2_of_a_bin_stored_by_its_counts(self):
+        # g2 and the g2 of the segments come from the transforms, a few
+        # pixels at a time here, for a number of frames that is not five
+        # segments; the last lags are as good as the first
+        counts = self.counts[:598]
+        ref = [np.array(c2) for c2 in self.reference(counts=counts)]
+        frames = torch.as_tensor(counts).to(torch.uint8)
+        for device in DEVICES:
+            with self.subTest(device=device), \
+                    patch.object(twotime_module, "FFT_BYTES", 16 * 1200 * 64), \
+                    patch.object(twotime_module, "add_diagonal_sums",
+                                 side_effect=AssertionError("a product of frames")) as product:
+                tt = TwotimeCorrelator(self.qinfo, 598, det_size=(1, counts.shape[1]),
+                                       storage="sparse", device=device)
+                tt.process(frames.to(device))
+                tt.post_process(smooth_method="sqmap")
+                written = []
+                tt.write_results(written.append)
+                product.assert_not_called()
+                g2, segments = written[-1]["c2_g2"], written[-1]["c2_g2_segments"]
+                self.assertEqual((g2.shape, segments.shape), ((598, 3), (119, 5, 3)))
+                for n, c2 in enumerate(ref):
+                    np.testing.assert_allclose(g2[:, n], naive_diagonal_means(c2), rtol=2e-6)
+                    for k in range(5):
+                        sl = slice(k * 119, (k + 1) * 119)
+                        np.testing.assert_allclose(segments[:, k, n],
+                                                   naive_diagonal_means(c2[sl, sl]), rtol=2e-6)
+
+    def test_fewer_frames_than_segments(self):
+        for frames in (1, 3):
+            counts = self.counts[:frames] + 1
+            tt = TwotimeCorrelator(self.qinfo, frames, det_size=(1, counts.shape[1]), storage="dense")
+            tt.process(torch.as_tensor(counts).to(torch.uint8))
+            tt.post_process(smooth_method="sqmap")
+            written = []
+            tt.write_results(written.append)
+            self.assertEqual(written[-1]["c2_g2"].shape, (frames, 3))
+            self.assertEqual(written[-1]["c2_g2_segments"].shape, (0, 5, 3))
+            for n, c2 in enumerate(self.reference(counts=counts)):
+                np.testing.assert_allclose(written[-1]["c2_g2"][:, n], naive_diagonal_means(c2), rtol=2e-6)
 
     def test_summary_needs_every_bin(self):
         tt = self.run_correlator()
