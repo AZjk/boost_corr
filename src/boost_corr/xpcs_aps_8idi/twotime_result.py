@@ -44,7 +44,8 @@ Version 2
     needs no correction.
 
     ``candidate_bytes``, (bins, forms) in the order of ``candidate_forms``, has
-    the estimated bytes the choice was made by (NaN: not estimated), and
+    the estimated bytes the choice was made by (NaN: not estimated, as c2 of
+    a bin whose counts take less than half of the float32 triangle), and
     ``nonzero_fraction``, ``mean_count``, ``max_count`` what was measured of
     the bin.
 

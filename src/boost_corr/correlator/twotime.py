@@ -74,6 +74,11 @@ SAMPLES = 3
 RAW_SAMPLE_ELEMENTS = 2**20
 # the same for the rows of c2 of a sample, which have frames elements each
 TRIANGLE_SAMPLE_ELEMENTS = 2**20
+# c2 is sized only for a bin whose counts take more than this share of the
+# float32 triangle as it is in memory: the filter leaves 0.55 to 0.8 of the
+# triangle of a bin with speckle, and less only of a bin of so few photons
+# that its counts take far less still
+TRIANGLE_SHARE = 0.5
 # the counts go to the host this many bytes of int32 at a time
 RAW_BLOCK_BYTES = 2**28
 
@@ -618,20 +623,26 @@ class TwotimeCorrelator(FrameCorrelator):
         """
         The form dq bin n takes the fewest bytes in, of those that hold it
         exactly: (form, dtype of the counts). The sizes of the candidates and
-        what was measured of the bin are kept for the file.
+        what was measured of the bin are kept for the file; the size of c2 is
+        NaN where it was not measured.
         """
         N = self.frame_num
         samples = self.sample_frames()
         sizes = dict.fromkeys(CANDIDATES, np.nan)
         features = [np.nan, np.nan, np.nan]
         dtype = None
-        if N <= GRAM_FRAMES:
-            sizes[FORM_C2] = self.triangle_bytes(n, scale, samples)
+        counts = np.inf
         if self.frames_integer:
             dtype, high = self.counts_dtype(n)
             raw, nonzero, mean = self.raw_bytes(n, samples, dtype)
             sizes.update(raw)
             features = [nonzero, mean, high]
+            counts = min(raw.values())
+        # the rows of c2 take the most time to size: they are left out for a
+        # bin whose counts are well below what the triangle can come to
+        triangle = 2 * N * (N + 1)
+        if N <= GRAM_FRAMES and counts >= TRIANGLE_SHARE * triangle:
+            sizes[FORM_C2] = self.triangle_bytes(n, scale, samples)
         if all(np.isnan(v) for v in sizes.values()):
             # averaged frames of a run too long for the device: there is no
             # other form than c2

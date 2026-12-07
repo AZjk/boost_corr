@@ -412,7 +412,7 @@ class TestForms(TwotimeStorageCase):
                                            device=device)
                 self.check_forms(tt, fname)
 
-    def check_forms(self, tt, fname, smooth="sqmap", preview_size=64, estimate=0.25):
+    def check_forms(self, tt, fname, smooth="sqmap", preview_size=64, estimate=0.25, c2_sized=None):
         N = self.FRAME_NUM
         with h5py.File(fname, "r") as f:
             group = f["/xpcs/twotime"]
@@ -424,9 +424,15 @@ class TestForms(TwotimeStorageCase):
             # the choice is the smallest estimate, and the estimate is close
             sizes = group["candidate_bytes"][()]
             self.assertEqual(sizes.shape, (3, 3))
-            self.assertFalse(np.any(np.isnan(sizes)))
+            self.assertFalse(np.any(np.isnan(sizes[:, 1:])))
+            # c2 is sized only where the counts are not well below the
+            # triangle: there it cannot be the smallest
+            if c2_sized is None:
+                c2_sized = sizes[:, 1:].min(axis=1) >= twotime_module.TRIANGLE_SHARE * 2 * N * (N + 1)
+                self.assertEqual(list(c2_sized), [False, True, False])
+            np.testing.assert_array_equal(~np.isnan(sizes[:, 0]), c2_sized)
             for row, form in zip(sizes, self.FORMS):
-                best = ["c2", "raw_dense", "raw_sparse"][int(np.argmin(row))]
+                best = ["c2", "raw_dense", "raw_sparse"][int(np.nanargmin(row))]
                 self.assertEqual(best, form)
             # zstd alone: a reader needs no other filter
             for name in ("bins/00001/dense", "bins/00003/data", "correlation_map/c2_00002",
@@ -440,7 +446,7 @@ class TestForms(TwotimeStorageCase):
                              for k in ("indptr", "indices", "data")),
             }
             for n, number in enumerate(written):
-                self.assertLess(abs(np.min(sizes[n]) - written[number]) / written[number], estimate)
+                self.assertLess(abs(np.nanmin(sizes[n]) - written[number]) / written[number], estimate)
 
             # what was measured of the bins
             nonzero = [(self.counts[:, dq] > 0).mean() for dq in self.qinfo["dq_slc"]]
@@ -636,8 +642,28 @@ class TestForms(TwotimeStorageCase):
                 patch.object(twotime_module, "stored_bytes", wraps=twotime_module.stored_bytes) as sized:
             tt, fname = self.correlate(storage="auto", full_frames=64, preview_size=64)
         rows = [call.args[0]["c2"][0].shape[0] for call in sized.call_args_list if "c2" in call.args[0]]
-        self.assertEqual(rows, [40] * 9)
+        # of the one bin whose counts are not well below the triangle
+        self.assertEqual(rows, [40] * 3)
         self.check_forms(tt, fname, estimate=0.25)
+
+    def test_c2_left_unsized_is_not_the_smallest(self):
+        # with c2 sized for every bin the choice is the same, and c2 of the
+        # bins it is left out for is far from the smallest
+        with patch.object(twotime_module, "TRIANGLE_SHARE", 0):
+            tt, fname = self.correlate(storage="auto", full_frames=64, preview_size=64)
+        self.check_forms(tt, fname, c2_sized=[True, True, True])
+        with h5py.File(fname, "r") as f:
+            sizes = f["/xpcs/twotime/candidate_bytes"][()]
+        for n in (0, 2):
+            self.assertGreater(sizes[n, 0], 4 * sizes[n, 1:].min())
+
+    def test_c2_of_averaged_frames_is_always_sized(self):
+        # there are no counts to go by
+        counts = self.counts.reshape(-1, 2, self.counts.shape[1]).mean(axis=1)
+        with patch.object(twotime_module, "TRIANGLE_SHARE", 1e9):
+            _, fname = self.correlate(counts=counts, dtype=torch.float32, storage="auto", full_frames=64)
+        with h5py.File(fname, "r") as f:
+            self.assertFalse(np.any(np.isnan(f["/xpcs/twotime/candidate_bytes"][:, 0])))
 
     def test_the_last_block_of_a_preview(self):
         # 25 frames in blocks of 4: the last block is one frame, without a
