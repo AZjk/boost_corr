@@ -200,13 +200,16 @@ class TestFrameCache(unittest.TestCase):
             np.testing.assert_allclose(c2, np.triu(ref), atol=atol)
 
     def test_cache_dtype(self):
-        # up to two bytes as they are, wider ones in bfloat16
+        # up to two bytes as they are; wider integers in uint16, as counts
+        # are not negative, while they fit; wider floats in float32
         for frame_dtype, dtype in (
             (torch.uint8, torch.uint8),
             (torch.int16, torch.int16),
             (torch.bfloat16, torch.bfloat16),
-            (torch.int32, torch.bfloat16),
-            (torch.float32, torch.bfloat16),
+            (torch.int32, torch.uint16),
+            (torch.int64, torch.uint16),
+            (torch.float32, torch.float32),
+            (torch.float64, torch.float32),
         ):
             with self.subTest(frame_dtype=frame_dtype):
                 frames = torch.tensor(self.counts).to(frame_dtype)
@@ -263,14 +266,111 @@ class TestFrameCache(unittest.TestCase):
                                 np.testing.assert_allclose(a[key], b[key], atol=1e-5)
 
     def test_averaged_frames(self):
-        # frames that are not integers lose some bits in bfloat16, and none
-        # in a float32 cache
+        # frames that are not integers are kept in float32, as they come;
+        # they would lose some bits in bfloat16
         frames = self.counts.reshape(-1, 3, 20).mean(axis=1)
-        _, res = self.run_twotime(torch.tensor(frames, dtype=torch.float32))
-        self.check(res, frames, 'sqmap', atol=0.05)
-        _, res = self.run_twotime(torch.tensor(frames, dtype=torch.float32),
-                                  dtype=torch.float32)
-        self.check(res, frames, 'sqmap')
+        frames = torch.tensor(frames, dtype=torch.float32)
+        for smooth in ('sqmap', 'dqmap', None):
+            with self.subTest(smooth=smooth):
+                tt, res = self.run_twotime(frames, smooth)
+                self.assertEqual(tt.cache.dtype, torch.float32)
+                self.assertTrue(torch.equal(tt.cache, frames))
+                self.check(res, frames.numpy(), smooth)
+        _, res = self.run_twotime(frames, None, dtype=torch.bfloat16)
+        with self.assertRaises(AssertionError):
+            self.check(res, frames.numpy(), None)
+
+    def bright_counts(self):
+        # hundreds to thousands of photons a pixel: beyond the 256 that
+        # bfloat16 holds exactly, within int16
+        rng = np.random.default_rng(3)
+        rate = rng.uniform(300, 6000, (1, 20))
+        return rng.poisson(rate, (self.FRAME_NUM, 20))
+
+    def test_counts_above_256_are_kept_as_they_are(self):
+        counts = self.bright_counts()
+        self.assertGreater(counts.min(), 256)
+        for frame_dtype in (torch.int16, torch.int32, torch.int64):
+            for device in DEVICES:
+                with self.subTest(frame_dtype=frame_dtype, device=device):
+                    frames = torch.tensor(counts).to(frame_dtype)
+                    # without smoothing c2 follows the counts themselves
+                    tt, res = self.run_twotime(frames.to(device), None,
+                                               device=device)
+                    # int16 frames are in the two bytes as they are
+                    self.assertEqual(
+                        tt.cache.dtype,
+                        torch.int16 if frame_dtype == torch.int16 else torch.uint16)
+                    np.testing.assert_array_equal(tt.cache.cpu().numpy(), counts)
+                    self.check(res, counts, None, atol=2e-6)
+        # the same counts rounded to 8 bits are not within that
+        frames = torch.tensor(counts, dtype=torch.int32)
+        _, res = self.run_twotime(frames, None, dtype=torch.bfloat16)
+        with self.assertRaises(AssertionError):
+            self.check(res, counts, None, atol=2e-6)
+
+    def test_counts_up_to_65535_stay_in_two_bytes(self):
+        # what int16 could not hold: the counts are not negative, and uint16
+        # takes the same two bytes up to twice as much
+        counts = self.bright_counts()
+        counts[2, 11] = 40000
+        counts[30, 3] = 65535
+        for frame_dtype in (torch.int32, torch.int64):
+            for device in DEVICES:
+                with self.subTest(frame_dtype=frame_dtype, device=device):
+                    frames = torch.tensor(counts).to(frame_dtype)
+                    with self.assertLogs('boost_corr.correlator.twotime',
+                                         'INFO') as cm:
+                        tt, res = self.run_twotime(frames.to(device), None,
+                                                   device=device)
+                    self.assertEqual(tt.cache.dtype, torch.uint16)
+                    self.assertEqual(
+                        [line for line in cm.output if 'widened' in line], [])
+                    np.testing.assert_array_equal(tt.cache.cpu().numpy(), counts)
+                    self.check(res, counts, None, atol=2e-6)
+
+    def test_cache_is_widened_for_a_count_that_does_not_fit(self):
+        # a negative count (a bad pixel) or one beyond uint16 in the first
+        # batch, in a later one: the frames before it are kept
+        for frame, value in ((2, -1), (29, 70000), (47, -40000)):
+            counts = self.bright_counts()
+            counts[frame, 11] = value
+            for frame_dtype in (torch.int32, torch.int64):
+                for device in DEVICES:
+                    with self.subTest(frame=frame, frame_dtype=frame_dtype,
+                                      device=device):
+                        frames = torch.tensor(counts).to(frame_dtype)
+                        with self.assertLogs('boost_corr.correlator.twotime',
+                                             'INFO') as cm:
+                            tt, res = self.run_twotime(frames.to(device), None,
+                                                       device=device)
+                        self.assertEqual(tt.cache.dtype, frame_dtype)
+                        np.testing.assert_array_equal(tt.cache.cpu().numpy(),
+                                                      counts)
+                        widened = [line for line in cm.output if 'widened' in line]
+                        self.assertEqual(len(widened), 1)
+                        self.assertIn(f'a count of {value} does not fit in uint16',
+                                      widened[0])
+                        # a count below zero is not a count: a bad pixel
+                        self.assertEqual('bad pixel' in widened[0], value < 0)
+                        if value > 0:
+                            self.check(res, counts, None, atol=2e-6)
+
+    def test_cache_is_widened_a_block_at_a_time(self):
+        counts = self.bright_counts()
+        counts[40, 0] = 70000
+        frames = torch.tensor(counts, dtype=torch.int32)
+        # three frames of uint16 at a time
+        with patch.object(twotime_module, 'RAW_BLOCK_BYTES', 3 * 20 * 2):
+            tt, _ = self.run_twotime(frames, None)
+        self.assertEqual(tt.cache.dtype, torch.int32)
+        np.testing.assert_array_equal(tt.cache.numpy(), counts)
+
+    def test_a_given_dtype_is_not_widened(self):
+        counts = self.bright_counts()
+        frames = torch.tensor(counts, dtype=torch.int32)
+        tt, _ = self.run_twotime(frames, None, dtype=torch.bfloat16)
+        self.assertEqual(tt.cache.dtype, torch.bfloat16)
 
     def test_pixels_without_sq_bin(self):
         # the pixels of a dq bin that are in no sq bin are not smoothed
@@ -296,7 +396,9 @@ class TestFrameCache(unittest.TestCase):
         self.assertIsNone(tt.cache)
         for frame_dtype, dtype in ((torch.uint8, torch.uint8),
                                    (torch.uint8, torch.uint8),
-                                   (torch.int32, torch.bfloat16)):
+                                   (torch.int32, torch.uint16),
+                                   (torch.int32, torch.uint16),
+                                   (torch.float32, torch.float32)):
             before = tt.cache
             tt.reset()
             tt.process(torch.tensor(self.counts).to(frame_dtype))
@@ -306,6 +408,27 @@ class TestFrameCache(unittest.TestCase):
                 self.assertIs(tt.cache, before)
             _, gen = tt.get_results()
             self.check(list(gen), self.counts, 'sqmap')
+
+    def test_a_widened_cache_stays_for_the_next_dataset(self):
+        tt = TwotimeCorrelator(qinfo=make_qinfo(), det_size=(4, 5),
+                               frame_num=self.FRAME_NUM)
+        counts = self.bright_counts()
+        counts[20, 4] = 70000
+        tt.process(torch.tensor(counts, dtype=torch.int32))
+        self.assertEqual(tt.cache.dtype, torch.int32)
+        before = tt.cache
+        # the next one has no such count
+        tt.reset()
+        tt.process(torch.tensor(self.counts, dtype=torch.int32))
+        self.assertIs(tt.cache, before)
+        np.testing.assert_array_equal(tt.cache.numpy(), self.counts)
+        tt.post_process(smooth_method='sqmap')
+        _, gen = tt.get_results()
+        self.check(list(gen), self.counts, 'sqmap')
+        # frames of another dtype get a cache of theirs
+        tt.reset()
+        tt.process(torch.tensor(self.counts, dtype=torch.uint8))
+        self.assertEqual(tt.cache.dtype, torch.uint8)
 
     def test_cache_is_logged(self):
         tt = TwotimeCorrelator(qinfo=make_qinfo(), det_size=(4, 5),

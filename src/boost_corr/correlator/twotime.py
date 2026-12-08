@@ -111,13 +111,31 @@ def to_host(tensor, dtype):
 
 def cache_dtype(frame_dtype):
     """
-    The dtype the frames are kept in: their own if it takes up to two bytes,
-    so that the photon counts stay as they are; bfloat16 for the wider ones,
-    which is exact up to 256 and has 8 significant bits beyond.
+    The dtype the cache starts in for frames of frame_dtype, which holds
+    them as they are:
+
+    * up to two bytes (uint8, int16): their own;
+    * wider integers (int32 of the Eiger and Lambda files): uint16. A count
+      is not negative, so the two bytes that bfloat16 took hold the counts
+      up to 65535. A count above that, or below zero (a bad pixel), widens
+      the cache to the dtype of the frames, see TwotimeCorrelator.fit_cache.
+      torch has few operations for uint16: the cache is only sliced,
+      converted and summed, and counts_block hands out int32;
+    * wider floats (float32 of averaged frames): float32, in which c2 is
+      computed.
     """
     if torch.empty(0, dtype=frame_dtype).element_size() <= 2:
         return frame_dtype
-    return torch.bfloat16
+    if frame_dtype.is_floating_point:
+        return torch.float32
+    return torch.uint16
+
+
+def cache_itemsize(dtype):
+    """the bytes a value takes in the cache cache_dtype() starts with, for
+    frames of the numpy dtype"""
+    dtype = np.dtype(dtype)
+    return min(dtype.itemsize, 4 if dtype.kind == "f" else 2)
 
 
 def add_diagonal_sums(total, upper):
@@ -205,9 +223,10 @@ class TwotimeCorrelator(FrameCorrelator):
     are the slices qinfo lists. frame_idx is the position of those pixels in
     the frames that come in; without it the frames must have that layout.
 
-    The cache has the frames as they came in, in cache_dtype() of theirs
-    unless dtype is given. A bin is turned into float32 and smoothed when its
-    c2 is computed, a chunk of pixels at a time.
+    The cache has the frames as they came in, value for value: in
+    cache_dtype() of theirs, widened when a count does not fit, unless dtype
+    is given. A bin is turned into float32 and smoothed when its c2 is
+    computed, a chunk of pixels at a time.
     """
 
     def __init__(
@@ -242,7 +261,8 @@ class TwotimeCorrelator(FrameCorrelator):
 
         self.method = method
         if dtype is None and method == "window":
-            dtype = torch.bfloat16
+            # the products of the window are taken in the cache
+            dtype = torch.float32
         # None: by the dtype of the frames
         self.dtype = dtype
         self.sq_in_dq = self.group_sq_slices()
@@ -312,11 +332,50 @@ class TwotimeCorrelator(FrameCorrelator):
 
     def prepare_cache(self, frame_dtype):
         """allocate the cache for frames of this dtype, unless it is there"""
-        dtype = self.dtype if self.dtype is not None else cache_dtype(frame_dtype)
-        if self.cache is not None and self.cache.dtype == dtype:
+        if self.dtype is not None:
+            wanted = (self.dtype,)
+        else:
+            # a cache that was widened for the previous dataset stays so:
+            # the next one is likely to have such counts too
+            wanted = (cache_dtype(frame_dtype), frame_dtype)
+        if self.cache is not None and self.cache.dtype in wanted:
             return
         self.cache = None  # the cache of another dataset goes first
-        self.cache = torch.zeros(self.cache_shape, device=self.device, dtype=dtype)
+        self.cache = torch.zeros(self.cache_shape, device=self.device, dtype=wanted[0])
+        self.log_cache()
+
+    def fit_cache(self, x):
+        """
+        Widen the cache to the dtype of the frames x if it cannot hold them
+        as they are: integers wider than the cache with a value out of its
+        range. The frames in the cache go to the host and come back a block
+        at a time, so that the device does not have both caches at once.
+        A dtype that was given is left alone.
+        """
+        cache = self.cache
+        if self.dtype is not None or cache.dtype.is_floating_point or x.dtype.is_floating_point:
+            return
+        if x.element_size() <= cache.element_size() or x.numel() == 0:
+            return
+        low, high = torch.aminmax(x)
+        limits = torch.iinfo(cache.dtype)
+        if limits.min <= int(low) and int(high) <= limits.max:
+            return
+
+        narrow = str(cache.dtype).replace("torch.", "")
+        value = int(high) if int(high) > limits.max else int(low)
+        # the counts of a detector are not negative
+        hint = ", a bad pixel" if value < 0 else ""
+        logger.info(f"frame cache: widened, a count of {value} does not fit in {narrow}{hint}")
+        # a copy on the host, or the cache itself if it is there
+        filled = cache[: self.cache_ptr].cpu()
+        del cache
+        self.cache = None
+        self.cache = torch.zeros(self.cache_shape, device=self.device, dtype=x.dtype)
+        rows = max(1, RAW_BLOCK_BYTES // max(1, filled.element_size() * filled.shape[1]))
+        for a in range(0, self.cache_ptr, rows):
+            b = min(a + rows, self.cache_ptr)
+            self.cache[a:b] = filled[a:b].to(self.device)
         self.log_cache()
 
     def log_cache(self):
@@ -346,13 +405,15 @@ class TwotimeCorrelator(FrameCorrelator):
     @staticmethod
     def cache_size_gb(qpm, dset, dq_selection=None):
         """
-        the memory the frame cache takes for this dataset, in GB; from the
-        dtype the dataset says its frames have, before any is read
+        The memory the frame cache takes for this dataset, in GB; from the
+        dtype the dataset says its frames have, before any is read. A cache
+        of int32 frames that is widened for a count above 65535 or below zero
+        takes twice this.
         """
         pixel_num = qpm.get_sort_plan(dq_selection)["frame_idx"].numel()
-        # averaged frames are float32; see cache_dtype for the two bytes
-        itemsize = 4 if dset.avg_frame > 1 else np.dtype(dset.dtype).itemsize
-        return dset.frame_num * pixel_num * min(itemsize, 2) / 1024**3
+        # averaged frames are float32
+        dtype = np.float32 if dset.avg_frame > 1 else dset.dtype
+        return dset.frame_num * pixel_num * cache_itemsize(dtype) / 1024**3
 
     def describe(self):
         logger.info(
@@ -389,6 +450,7 @@ class TwotimeCorrelator(FrameCorrelator):
                         f"frames ({x.dtype}) are not counts: use {UPPER_TRIANGLE!r}, "
                         f"{UPPER_TRIANGLE_BFLOAT16!r} or {AUTO!r}"
                     )
+            self.fit_cache(x)
             sz = x.shape[0]
             self.cache[self.cache_ptr : self.cache_ptr + sz] = x
             self.cache_ptr += sz
@@ -555,10 +617,12 @@ class TwotimeCorrelator(FrameCorrelator):
         return [slice(a, a + rows) for a in starts]
 
     def counts_block(self, frames, n):
-        """the counts of dq bin n in the frames, as integers on the device"""
+        """the counts of dq bin n in the frames, a slice, as integers on the
+        device"""
         block = self.cache[frames, self.dq_slc[n]]
-        if block.dtype.is_floating_point:
-            # counts that came as wider integers are kept in bfloat16
+        # a float cache is one whose dtype was given; torch has no nonzero,
+        # min or max for uint16, and a tensor cannot index it on the device
+        if block.dtype.is_floating_point or block.dtype == torch.uint16:
             block = block.to(torch.int32)
         return block
 
@@ -615,8 +679,15 @@ class TwotimeCorrelator(FrameCorrelator):
     def counts_dtype(self, n):
         """the narrowest integers that hold the counts of dq bin n, and the
         largest count"""
-        column = self.cache[:, self.dq_slc[n]]
-        low, high = int(column.min()), int(column.max())
+        npix = self.dq_slc[n].stop - self.dq_slc[n].start
+        # a block of frames at a time, as int32 when the cache is uint16
+        step = max(1, RAW_BLOCK_BYTES // (4 * npix))
+        low = high = None
+        for a in range(0, self.cache.shape[0], step):
+            lo, hi = torch.aminmax(self.counts_block(slice(a, a + step), n))
+            lo, hi = int(lo), int(hi)
+            low = lo if low is None else min(low, lo)
+            high = hi if high is None else max(high, hi)
         return integer_dtype(high, low), high
 
     def choose_form(self, n, scale):

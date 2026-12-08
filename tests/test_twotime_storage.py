@@ -683,10 +683,36 @@ class TestForms(TwotimeStorageCase):
                 self.assertEqual(preview[-1, -1], preview[-1, -2])
 
     def test_wider_frames(self):
-        # counts that come as int32 are kept in bfloat16 and stored as integers
+        # counts that come as int32 are kept in uint16 and stored as integers
         tt, fname = self.correlate(dtype=torch.int32, storage="auto", full_frames=64, preview_size=64)
-        self.assertEqual(tt.cache.dtype, torch.bfloat16)
+        self.assertEqual(tt.cache.dtype, torch.uint16)
         self.check_forms(tt, fname)
+
+    def test_counts_of_wider_frames_are_stored_as_they_are(self):
+        # int32 frames with counts beyond what bfloat16 holds (256) and beyond
+        # int16 (32767) that uint16 holds; then one beyond uint16, and a
+        # negative one (a bad pixel), each of which widens the cache after the
+        # first batches
+        counts = self.counts.copy()
+        counts[3, 5] = 301
+        counts[10, 3000] = 12345
+        counts[20, 3001] = 40000
+        for high, cache, stored in (
+            (None, torch.uint16, np.uint16),
+            (70001, torch.int32, np.uint32),
+            (-1, torch.int32, np.int16),
+        ):
+            if high is not None:
+                counts[400, 7] = high
+            for storage in ("dense", "sparse"):
+                with self.subTest(high=high, storage=storage):
+                    tt, fname = self.correlate(counts=counts, dtype=torch.int32, storage=storage)
+                    self.assertEqual(tt.cache.dtype, cache)
+                    with h5py.File(fname, "r") as f:
+                        name = "dense" if storage == "dense" else "data"
+                        self.assertEqual(f[f"/xpcs/twotime/bins/00001/{name}"].dtype, stored)
+                        for (number, _), dq in zip(reader.bins_of(f), self.qinfo["dq_slc"]):
+                            np.testing.assert_array_equal(reader.counts_of(f, number), counts[:, dq])
 
     def test_averaged_frames_are_not_counts(self):
         # frames that are not integers have no raw form
