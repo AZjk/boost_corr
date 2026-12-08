@@ -33,8 +33,20 @@ def read_imm_header(file):
     return imm_header
 
 
+def uint16_counts(bits):
+    """
+    The counts of pixels that are uint16 in the file, as int32 on the device,
+    from their bits as int16: they cross to the device in two bytes a pixel,
+    and int32 holds all of 0 to 65535, which int16 does not. torch has few
+    operations for uint16.
+    """
+    return bits.to(torch.int32) & 0xFFFF
+
+
 class ImmDataset(XpcsDataset):
     """
+    The frames are int32: the counts in the file are uint16, 0 to 65535.
+
     Parameters
     ----------
     filename: string
@@ -45,7 +57,7 @@ class ImmDataset(XpcsDataset):
     def __init__(
         self,
         *args,
-        dtype=np.int16,
+        dtype=np.int32,
         frames_per_point=1,
         **kwargs,
     ):
@@ -114,9 +126,10 @@ class ImmDataset(XpcsDataset):
         for (start_byte, event_num) in toc:
             self.fh.seek(start_byte)
             imgs.append(np.fromfile(self.fh, dtype=np.uint16, count=event_num))
-        imgs = np.array(imgs).astype(np.int16)
+        # the bits of the uint16 pixels, as int16
+        imgs = np.array(imgs, dtype=np.uint16).view(np.int16)
         x = torch.from_numpy(imgs).to(self.device, non_blocking=True)
-        return x
+        return uint16_counts(x)
 
     def __get_frame_sparse__(self, batch_idx):
         beg, end, size = self.get_raw_index(batch_idx)
@@ -130,16 +143,17 @@ class ImmDataset(XpcsDataset):
             self.fh.seek(start_byte)
             frame.append(np.zeros(event_num, dtype=np.int16) + n)
             index.append(np.fromfile(self.fh, dtype=np.int32, count=event_num))
+            # a count is 2 bytes, uint16; read as the bits of int16
             count.append(
-                np.fromfile(self.fh, dtype=self.dtype, count=event_num))
+                np.fromfile(self.fh, dtype=np.int16, count=event_num))
 
         # frame = torch.tensor(np.concatenate(frame), device=self.device)
         frame = torch.from_numpy(np.concatenate(frame)).to(self.device,
                 non_blocking=True)
         index = torch.from_numpy(np.concatenate(index)).to(self.device,
                 non_blocking=True)
-        count = torch.from_numpy(np.concatenate(count)).to(self.device,
-                non_blocking=True)
+        count = uint16_counts(torch.from_numpy(np.concatenate(count)).to(
+            self.device, non_blocking=True))
 
         return self.sparse_to_dense(index, frame, count, size)
 
