@@ -7,7 +7,6 @@ path (multitau, twotime) cuts batches out of that table; the event correlator ta
 the table as it is.
 """
 
-import json
 import logging
 import os
 
@@ -22,58 +21,6 @@ from .xpcs_dataset import XpcsDataset, np_torch_map
 
 logger = logging.getLogger(__name__)
 
-# what a run configuration file may set; the values go to timepix4_reader.read_events
-_RUN_CONFIG_KEYS = (
-    "tot_range_ns",
-    "drop_pixels",
-    "drop_bad_uft",
-    "drop_saturated_tot",
-    "recover_head",
-    "threads",
-)
-
-
-def load_run_config(path):
-    """Reader options from a run configuration file (.json, or .yaml with PyYAML).
-
-    Example::
-
-        {"tot_range_ns": [3.125, 100], "drop_pixels": [[222, 511], [220, 0]]}
-
-    tot_range_ns null turns the time-over-threshold cut off.  Keys that are not
-    reader options are ignored with a warning.
-    """
-    if not path:
-        return {}
-    if not os.path.isfile(path):
-        raise exc.ConfigurationError(f"run configuration file not found: {path}")
-    with open(path, "r") as f:
-        text = f.read()
-    if str(path).lower().endswith(".json"):
-        config = json.loads(text)
-    else:
-        try:
-            import yaml
-        except ImportError as e:
-            raise exc.ConfigurationError(
-                f"reading {path} needs PyYAML; install it or give a .json file"
-            ) from e
-        config = yaml.safe_load(text)
-    if config is None:
-        return {}
-    if not isinstance(config, dict):
-        raise exc.ConfigurationError(f"{path}: expected a mapping of options")
-    unknown = sorted(k for k in config if k not in _RUN_CONFIG_KEYS)
-    if unknown:
-        logger.warning(f"{path}: ignoring keys that are not reader options: {unknown}")
-    options = {k: config[k] for k in _RUN_CONFIG_KEYS if k in config}
-    if options.get("tot_range_ns") is not None:
-        lo, hi = options["tot_range_ns"]
-        options["tot_range_ns"] = (float(lo), float(hi))
-    if options.get("drop_pixels") is not None:
-        options["drop_pixels"] = tuple((int(x), int(y)) for x, y in options["drop_pixels"])
-    return options
-
 
 class TimepixAnalysisDataset(XpcsDataset):
     """
@@ -84,8 +31,6 @@ class TimepixAnalysisDataset(XpcsDataset):
         <name>_TOP.bin or <name>_BOT.bin
     bin_time_s: float
         width of a frame in seconds
-    run_config_path: string, optional
-        file with reader options, see load_run_config
     """
 
     def __init__(
@@ -94,7 +39,6 @@ class TimepixAnalysisDataset(XpcsDataset):
         dtype=np.uint8,
         total_frames=None,
         bin_time_s=1e-6,
-        run_config_path=None,
         device="cpu",
         **kwargs,
     ):
@@ -108,10 +52,9 @@ class TimepixAnalysisDataset(XpcsDataset):
         self.dataset_type = "Timepix4Dataset"
         self.is_sparse = True
 
-        options = load_run_config(run_config_path)
         members, _ = tpx4.find_members(self.fname)
         self.raw_size = sum(os.path.getsize(m.path) for m in members) / (1024**2)
-        events = tpx4.read_events(self.fname, **options)
+        events = tpx4.read_events(self.fname)
         self.detector = events.detector
         self.num_chips = events.num_chips
         self.chip_size = (tpx4.ROWS, tpx4.COLS)

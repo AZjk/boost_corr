@@ -228,7 +228,7 @@ usage: boost_corr [-h] -r RAW_FILENAME [-q QMAP_FILENAME] [-o OUTPUT_DIR]
                   [-d DQ_SELECTION] [-v] [-G] [-n] [-np NUM_PARTIAL_G2]
                   [--crop-ratio-threshold CROP_RATIO_THRESHOLD] [-p PREFIX]
                   [-u SUFFIX] [--bin-time-s BIN_TIME_S]
-                  [--run-config-path RUN_CONFIG_PATH] [-w] [-c CONFIG_JSON]
+                  [-w] [-c CONFIG_JSON]
 
 Options:
   -h, --help            Show this help message and exit
@@ -266,7 +266,6 @@ Options:
   -p, --prefix          Prefix for result filename
   -u, --suffix          Suffix for result filename
   --bin-time-s          Time bin size in seconds for Timepix4 data [default: 1e-6]
-  --run-config-path     Path to the run configuration file for Timepix4 data
   --meta-fname          Path to the metadata file (if not provided, searches in raw data directory)
   -w, --overwrite       Overwrite existing result files
   -c, --config          Configuration JSON file path
@@ -416,26 +415,19 @@ boost_corr -i 0 -r /data/sample_r00001.tpx.000 -q /data/qmap.hdf \
 hit of the acquisition, with one time axis for all chips; the last, partial frame is
 left out.
 
-### Reader options
+### Filters
 
-Defaults: hits with a saturated time-over-threshold or an invalid fine-time code are
-left out, as are the known bad pixels of each detector; tempus data also gets a
-time-over-threshold cut of 3.125 to 100 ns. To change them, pass a JSON (or YAML) file
-with `--run-config-path`:
+Hits with a saturated time-over-threshold or an invalid fine-time code are left out, as
+are the known bad pixels of each detector; tempus data also gets a time-over-threshold
+cut of 3.125 to 100 ns. Further bad pixels belong in the mask of the qmap. To look at
+the data with other filters, call the reader from Python:
 
-```json
-{
-  "tot_range_ns": [3.125, 100],
-  "drop_pixels": [[222, 511], [220, 0]],
-  "drop_saturated_tot": true,
-  "drop_bad_uft": true,
-  "recover_head": true
-}
+```python
+from boost_corr.xpcs_aps_8idi.dataset.timepix4_reader import read_events
+
+events = read_events("/data/sample_r00001_TOP.bin", tot_range_ns=None, drop_pixels=None)
+pixel, frame, count = events.binned(1e-6)
 ```
-
-`tot_range_ns: null` turns the time-over-threshold cut off; `drop_pixels` is a list of
-`[x, y]` on the chip; `recover_head: false` leaves out the tempus hits written before
-the first heartbeat of the capture. Other keys in the file are ignored with a warning.
 
 ## GPU Scheduling
 

@@ -485,7 +485,6 @@ def solve_correlation(
     save_G2: bool = False,
     num_partial_g2: int = 0,
     bin_time_s: float = 1e-6,
-    run_config_path=None,
     max_memory: float = 36.0,
     # twotime-specific
     dq_selection: Optional[Union[str, Path]] = None,
@@ -599,7 +598,6 @@ def solve_correlation(
         "stride_frame": stride_frame,
         "signal_spill": signal_spill,
         "bin_time_s": bin_time_s,
-        "run_config_path": run_config_path,
     }
 
     raw_files = load_raw_list(raw)

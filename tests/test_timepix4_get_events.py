@@ -2,7 +2,6 @@
 """Tests for TimepixAnalysisDataset on synthetic raw files (see timepix4_synth):
 the sparse table it keeps, the dense batches for multitau/twotime, get_events()
 for the event correlator, and the routing of raw files to it."""
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,12 +10,9 @@ import numpy as np
 
 from boost_corr.xpcs_aps_8idi.dataset import timepix4_reader as tpx4
 from boost_corr.xpcs_aps_8idi.dataset.rigaku_handler import RigakuDataset
-from boost_corr.xpcs_aps_8idi.dataset.timepix4_handler import (
-    TimepixAnalysisDataset,
-    load_run_config,
-)
+from boost_corr.xpcs_aps_8idi.dataset.timepix4_handler import TimepixAnalysisDataset
 from boost_corr.xpcs_aps_8idi.dataset.utils import create_dataset, is_tempus_raw
-from boost_corr.xpcs_aps_8idi.exceptions import ConfigurationError, DatasetError
+from boost_corr.xpcs_aps_8idi.exceptions import DatasetError
 from boost_corr.xpcs_aps_8idi.xpcs_result import create_unique_file
 
 try:
@@ -27,6 +23,7 @@ except ImportError:  # run as a script
 T0 = 6_164_759_765
 BIN_S = 1e-5  # 400 ticks
 BIN_SUB = round(BIN_S * 1e9 / tpx4.UNIT_NS)
+MASKED = set(tpx4.DROP_TEMPUS + tpx4.DROP_AEON)
 
 
 def reference_frames(hits, cols, col_offsets=(0,), chip_of=None):
@@ -54,10 +51,10 @@ class HandlerCase(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def no_cuts(self):
-        path = self.dir / "no_cuts.json"
-        path.write_text(json.dumps({"tot_range_ns": None, "drop_pixels": []}))
-        return str(path)
+    def random_hits(self, *args):
+        """Hits that the default filters of both detectors keep."""
+        hits = synth.random_hits(self.rng, *args)
+        return [h for h in hits if (h["x"], h["y"]) not in MASKED]
 
     def all_batches(self, ds):
         return np.concatenate([ds[n].cpu().numpy() for n in range(len(ds))])
@@ -65,9 +62,8 @@ class HandlerCase(unittest.TestCase):
 
 class TestTempus(HandlerCase):
     def make(self, n=3000, span=3 * 65536, **kw):
-        self.hits = synth.random_hits(self.rng, n, T0 + 100, T0 + span)
+        self.hits = self.random_hits(n, T0 + 100, T0 + span)
         top = synth.write_tempus(self.dir, "A001_s_a0001_r00001", self.hits, T0, T0 + span)
-        kw.setdefault("run_config_path", self.no_cuts())
         return TimepixAnalysisDataset(str(top), bin_time_s=BIN_S, batch_size=64,
                                       device="cpu", **kw)
 
@@ -131,7 +127,7 @@ class TestTempus(HandlerCase):
             self.assertEqual(ds.det_size, (512, 448))
 
     def test_default_filters_are_the_tempus_ones(self):
-        ds = self.make(n=300, span=20_000, run_config_path=None)
+        ds = self.make(n=300, span=20_000)
         self.assertEqual(ds.read_stats["tot_range_ns"], tpx4.TOT_RANGE_TEMPUS)
         self.assertEqual(ds.read_stats["dropped_pixels"], len(tpx4.DROP_TEMPUS))
 
@@ -139,19 +135,17 @@ class TestTempus(HandlerCase):
         hits = [{"x": 1, "y": 1, "tick": T0 + 40_000 + k} for k in range(5)]
         top = synth.write_tempus(self.dir, "short", hits, T0, T0 + 65536)
         with self.assertRaises(DatasetError):
-            TimepixAnalysisDataset(str(top), bin_time_s=1e-3, device="cpu",
-                                   run_config_path=self.no_cuts())
+            TimepixAnalysisDataset(str(top), bin_time_s=1e-3, device="cpu")
 
 
 class TestThreeChips(HandlerCase):
     def test_canvas_and_common_time_origin(self):
-        per_chip = [synth.random_hits(self.rng, 700, 30, 2 * 65536) for _ in range(3)]
+        per_chip = [self.random_hits(700, 30, 2 * 65536) for _ in range(3)]
         for chip, hits in enumerate(per_chip):
             synth.write_flat(self.dir / f"B002_s_a0001_r00001.tpx.{chip:03d}",
                              synth.aeon_words(hits))
         ds = TimepixAnalysisDataset(str(self.dir / "B002_s_a0001_r00001.tpx.000"),
-                                    bin_time_s=BIN_S, batch_size=128, device="cpu",
-                                    run_config_path=self.no_cuts())
+                                    bin_time_s=BIN_S, batch_size=128, device="cpu")
         self.assertEqual((ds.detector, ds.num_chips), ("aeon750k", 3))
         self.assertEqual(ds.det_size, (512, 1352))
         hits = [h for chip in per_chip for h in chip]
@@ -198,23 +192,6 @@ class TestRouting(HandlerCase):
         ):
             out = create_unique_file(str(self.dir), f"/data/{raw}", overwrite=True)
             self.assertEqual(Path(out).name, expected)
-
-
-class TestRunConfig(HandlerCase):
-    def test_json(self):
-        path = self.dir / "run.json"
-        path.write_text(json.dumps({
-            "tot_range_ns": [3.125, 100], "drop_pixels": [[222, 511]],
-            "recover_head": False, "chip_layout": "ignored"}))
-        with self.assertLogs("boost_corr", level="WARNING"):
-            options = load_run_config(str(path))
-        self.assertEqual(options, {"tot_range_ns": (3.125, 100.0),
-                                   "drop_pixels": ((222, 511),), "recover_head": False})
-
-    def test_no_file(self):
-        self.assertEqual(load_run_config(None), {})
-        with self.assertRaises(ConfigurationError):
-            load_run_config(str(self.dir / "missing.json"))
 
 
 if __name__ == "__main__":

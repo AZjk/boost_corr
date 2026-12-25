@@ -34,7 +34,6 @@ class XpcsDataset(object):
         mask_crop=None,
         signal_spill="h",
         bin_time_s=1,  # bin time in seconds, placeholder for non-timepix detectors
-        run_config_path=None,  # run config path, placeholder for non-timepix detectors
     ):
         self.fname = fname
         self.raw_size = os.path.getsize(fname) / (1024**2)
