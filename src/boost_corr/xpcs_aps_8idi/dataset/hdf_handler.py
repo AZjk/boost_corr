@@ -252,7 +252,7 @@ class HdfDataset(XpcsDataset):
 
 def test():
     fname = (
-        "/clhome/MQICHU/ssd/xpcs_data_raw/A003_Cu3Au_att0_001/A003_Cu3Au_att0_001.imm"
+        "/clhome/MQICHU/ssd/xpcs_data_raw/A003/A003.imm"
     )
     ds = HdfDataset(fname)
     # for n in range(len(ds)):

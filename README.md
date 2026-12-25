@@ -136,8 +136,8 @@ Using GPU 0, with frame stride of 3 and averaging every 3 frames:
 
 ```bash
 boost_corr -t Multitau -i 0 \
-  -r /data/A005_Dragonite_25p_Quiescent_att0_Lq0_001_00001-20000.imm \
-  -q /data/qmap/harden201912_qmap_Dragonite_Lq0_S270_D54.h5 \
+  -r /data/A005.imm \
+  -q /data/qmap/harden201912_qmap_Lq0_S270_D54.h5 \
   -o /output \
   -f 3 -a 3 \
   -v
@@ -149,7 +149,7 @@ Using CPU with sqmap smoothing, averaging every 3 frames:
 
 ```bash
 boost_corr -t Twotime -i -1 \
-  -r /data/A056_Ludox15_att00_L2M_quiescent_001_001.h5 \
+  -r /data/A056.h5 \
   -q /data/qmap/leheny202202_qmap_2M_Test_S360_D60_A009.h5 \
   -o /output \
   -s sqmap \

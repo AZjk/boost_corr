@@ -191,8 +191,8 @@ def read_data(file_name, batch_size=1024):
 
 def test01():
     file_name = "/scratch/xpcs_data_raw/" + \
-                "A005_Dragonite_25p_Quiescent_att0_Lq0_001/" + \
-                "A005_Dragonite_25p_Quiescent_att0_Lq0_001_00001-20000.imm"
+                "A005/" + \
+                "A005.imm"
     read_data(file_name)
 
 
@@ -203,8 +203,8 @@ def test02():
 
 def test03():
     file_name = "/scratch/xpcs_data_raw/" + \
-                "A005_Dragonite_25p_Quiescent_att0_Lq0_001/" + \
-                "A005_Dragonite_25p_Quiescent_att0_Lq0_001_00001-20000.imm"
+                "A005/" + \
+                "A005.imm"
     for batch_size in (2 ** np.arange(12)):
         print(batch_size, read_data(file_name, batch_size))
 

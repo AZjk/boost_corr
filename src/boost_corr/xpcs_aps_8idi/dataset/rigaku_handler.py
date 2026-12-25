@@ -131,8 +131,8 @@ class RigakuDataset(XpcsDataset):
 
 def test():
     fname = (
-        "/home/beams/MQICHU/ramdisk/O018_Silica_D100_att0_Rq0_00001/"
-        "O018_Silica_D100_att0_Rq0_00001.bin"
+        "/home/beams/MQICHU/ramdisk/O018/"
+        "O018.bin"
     )
     ds = RigakuDataset(fname)
     # for n in range(len(ds)):
