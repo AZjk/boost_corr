@@ -384,8 +384,8 @@ solve_correlation(
 ## Timepix4 Detector Support
 
 boost-corr reads the raw files of both Timepix4 detectors used at 8-ID-I directly
-(`boost_corr.xpcs_aps_8idi.dataset.timepix4_reader`). It needs numba:
-`pip install "boost-corr[timepix]"`.
+(`boost_corr.xpcs_aps_8idi.dataset.timepix4_reader`). Reading is about 3 times faster
+with numba, which is optional: `pip install "boost-corr[timepix]"`.
 
 | Detector | Chips | Raw files of one acquisition | Detector size |
 |----------|-------|------------------------------|---------------|

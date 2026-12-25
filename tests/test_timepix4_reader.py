@@ -1,8 +1,15 @@
 """Tests for timepix4_reader on synthetic raw files (see timepix4_synth): word
-decoding, the two containers, 48-bit time reconstruction and time binning."""
+decoding, the two containers, 48-bit time reconstruction and time binning.
+
+The reader has its kernels twice, as loops for numba and in numpy.  Every test runs with
+both, and TestKernels compares the two on words that no detector would write."""
+import importlib.util
+import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -24,6 +31,20 @@ def expected_set(hits, cols=tpx4.COLS, col_offset=0):
     return sorted(
         (h["y"] * cols + h["x"] + col_offset, synth.expected_time(h)) for h in hits
     )
+
+
+def use_kernels(which):
+    return mock.patch.object(tpx4, "kernels", which)
+
+
+class NumpyKernels:
+    """Mixin: the tests of a class once more, with the numpy kernels."""
+
+    def setUp(self):
+        patcher = use_kernels(tpx4.KERNELS_NUMPY)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
 
 
 class TempDirCase(unittest.TestCase):
@@ -226,6 +247,134 @@ class TestBinning(unittest.TestCase):
         events = tpx4.Tpx4Events(np.empty(0, np.uint32), np.empty(0, np.int64), (512, 448))
         index, frame, count = events.binned(1e-6)
         self.assertEqual((index.size, frame.size, count.size), (0, 0, 0))
+
+
+class TestWordDecodeNumpy(NumpyKernels, TestWordDecode):
+    pass
+
+
+class TestTimeReconstructionNumpy(NumpyKernels, TestTimeReconstruction):
+    pass
+
+
+class TestContainersNumpy(NumpyKernels, TestContainers):
+    pass
+
+
+class TestBinningNumpy(NumpyKernels, TestBinning):
+    pass
+
+
+class TestKernels(TempDirCase):
+    """The numpy kernels give what the loops give: the same hits in the same order, and
+    the same counters."""
+
+    def both(self, func):
+        """func() with the loops and with the numpy kernels, these also in small chunks."""
+        with use_kernels(tpx4.KERNELS_LOOPS):
+            yield func()
+        with use_kernels(tpx4.KERNELS_NUMPY), warnings.catch_warnings():
+            warnings.simplefilter("error")
+            yield func()
+            for chunk in (1, 97, 1000):
+                with mock.patch.object(tpx4, "_CHUNK", chunk):
+                    yield func()
+
+    def compare_files(self, path, **kw):
+        first = None
+        for index, t_sub, stats, _ in self.both(lambda: tpx4.decode_file(path, **kw)):
+            if first is None:
+                first = (index, t_sub, stats)
+                continue
+            np.testing.assert_array_equal(index, first[0])
+            np.testing.assert_array_equal(t_sub, first[1])
+            self.assertEqual(stats, first[2])
+        return first
+
+    def messy_words(self, n_random):
+        """A stream with gaps and stale heartbeats, and random words here and there."""
+        hits = synth.random_hits(self.rng, 1500, 30, 12 * 65536)
+        for hit in hits[::7]:
+            hit.update(tot=int(self.rng.choice([0, 5, 60, 0x7FF])), ffall=9)
+        heartbeats = [hb for hb in synth.regular_heartbeats(0, 12 * 65536) if hb[0] > 0]
+        # gaps of 2 to 4 periods, one of them where there are no hits
+        heartbeats = [hb for k, hb in enumerate(heartbeats) if k not in (3, 8, 9, 14, 15, 16)]
+        hits = [h for h in hits if not 13 * 32769 < h["tick"] < 18 * 32769]
+        words = synth.aeon_words(hits, heartbeats=heartbeats, stale_after_reset=2)
+        words[self.rng.integers(0, words.size, 40)] = 0
+        extra = self.rng.integers(0, 2**64, n_random, dtype=np.uint64)
+        return np.insert(words, self.rng.integers(0, words.size, n_random), extra)
+
+    def test_decode(self):
+        path = self.dir / "run.tpx"
+        drop = self.rng.random(tpx4.NPIX) < 0.1
+        for n_random in (0, 300):
+            synth.write_flat(path, self.messy_words(n_random))
+            for kw in (
+                {},
+                {"recover_head": False, "drop": drop, "tot_range_ns": (3.125, 100.0)},
+                {"drop_bad_uft": False, "drop_saturated_tot": False, "col_offset": 452,
+                 "det_cols": 1352},
+            ):
+                with self.subTest(n_random=n_random, **{k: str(v)[:20] for k, v in kw.items()}):
+                    index, _, stats = self.compare_files(path, **kw)
+                    self.assertGreater(index.size, 500)
+                    self.assertGreater(stats["half0"]["placed_across_gap"], 0)
+
+    def test_decode_without_a_clock(self):
+        """Hits before the first control word, no T0Sync, and a half without heartbeats."""
+        hits = synth.random_hits(self.rng, 600, T0 + 100, T0 + 3 * 65536)
+        heartbeats = synth.regular_heartbeats(T0 + 40_000, T0 + 3 * 65536)
+        words = synth.half_stream(hits, 0, heartbeats) + synth.half_stream(hits, 1, [])
+        path = self.dir / "run.tpx"
+        synth.write_flat(path, words)
+        for recover_head in (True, False):
+            index, _, stats = self.compare_files(path, recover_head=recover_head)
+            self.assertGreater(index.size, 0)
+            self.assertGreater(stats["half1"]["no_heartbeat"], 0)
+
+    def test_decode_nothing(self):
+        path = self.dir / "run.tpx"
+        for words in ([], [0, 0], [synth.control_word(0, synth.HEARTBEAT, 5)]):
+            synth.write_flat(path, words)
+            self.assertEqual(self.compare_files(path)[0].size, 0)
+
+    def test_capture_with_any_number_of_words_in_use(self):
+        n = 9
+        frames = self.rng.integers(0, 256, (n, tpx4.UDP_FRAME), dtype=np.uint8)
+        frames[:, 49:53] = np.frombuffer(tpx4.UDP_MAGIC, np.uint8)
+        for f, used in enumerate((4928, 4960, 0, 8, 24, 4936, 5000, 65535, 4928)):
+            frames[f, :2] = np.frombuffer(used.to_bytes(2, "big"), np.uint8)
+        path = self.dir / "acq_TOP.bin"
+        frames.tofile(path)
+        first, *others = self.both(lambda: tpx4.read_words(path))
+        # 0 and what does not fit stand for all 620 words
+        self.assertEqual(first.size, 616 + 620 + 620 + 1 + 3 + 617 + 620 + 620 + 616)
+        for words in others:
+            np.testing.assert_array_equal(words, first)
+
+    def test_binned(self):
+        events = tpx4.Tpx4Events(
+            self.rng.integers(0, 40, 3000).astype(np.uint32),
+            self.rng.integers(-300, 200_000, 3000), (5, 8))
+        for kw in ({}, {"t0_sub": 1000}):
+            first, *others = self.both(lambda: events.binned(1e-6, **kw))
+            for rows in others:
+                for column, expected in zip(rows, first):
+                    np.testing.assert_array_equal(column, expected)
+                    self.assertEqual(column.dtype, expected.dtype)
+
+    def test_numpy_is_used_without_numba(self):
+        spec = importlib.util.spec_from_file_location("reader_without_numba", tpx4.__file__)
+        reader = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"numba": None, spec.name: reader}):
+            spec.loader.exec_module(reader)
+        self.assertIs(reader.kernels, reader.KERNELS_NUMPY)
+        hits = synth.random_hits(self.rng, 500, 30, 65536)
+        path = self.dir / "run.tpx"
+        synth.write_flat(path, synth.aeon_words(hits))
+        events = reader.read_events(path, drop_pixels=None)
+        self.assertEqual(events_as_set(events), expected_set(hits))
 
 
 if __name__ == "__main__":

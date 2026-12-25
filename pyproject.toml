@@ -37,7 +37,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# reading Timepix4 raw files (.tpx, .tpx.00N, tempus _TOP.bin/_BOT.bin)
+# faster reading of Timepix4 raw files (.tpx, .tpx.00N, tempus _TOP.bin/_BOT.bin)
 timepix = ["numba"]
 
 [project.urls]

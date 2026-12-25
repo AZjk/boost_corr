@@ -33,6 +33,9 @@ time that matches its 16 bits and is closest to the "stream time" at its positio
     hit count between the two.
 
 Every hit is placed on its own, so one corrupt timestamp cannot disturb its neighbours.
+
+The loops over the words and the hits are compiled by numba.  Where numba cannot be
+imported, numpy versions of them are used: the same result, about 3 times slower.
 """
 
 from __future__ import annotations
@@ -45,17 +48,23 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
 try:
     from numba import njit
-except ImportError as e:  # pragma: no cover - depends on the environment
-    raise ImportError(
-        "Reading Timepix4 raw files needs numba: pip install 'boost-corr[timepix]'"
-    ) from e
+except ImportError:  # not installed, or it does not support this numpy
+    njit = None
 
 logger = logging.getLogger(__name__)
+
+
+def _compiled(func):
+    """Compile a loop with numba.  Without numba it is left as it is, for the tests: it
+    gives the same result, but takes minutes for a real file."""
+    return func if njit is None else njit(nogil=True, cache=True)(func)
+
 
 COLS, ROWS = 448, 512  # one chip
 NPIX = COLS * ROWS
@@ -127,7 +136,7 @@ def sniff_container(path) -> str:
     raise ValueError(f"{path}: neither a UDP capture nor a uint64 word stream")
 
 
-@njit(nogil=True, cache=True)
+@_compiled
 def _unframe_udp(raw, out):
     """Strip the frame headers, undo the swap of each 16-byte word pair, drop the padding.
 
@@ -164,12 +173,12 @@ def read_words(path, container=None) -> np.ndarray:
         return np.fromfile(path, dtype="<u8")
     raw = np.fromfile(path, dtype=np.uint8)
     out = np.empty(raw.size // UDP_FRAME * UDP_WORDS, dtype=np.uint64)
-    k = _unframe_udp(raw, out)
+    k = kernels.unframe_udp(raw, out)
     return out[:k]
 
 
 # ----------------------------------------------------------------- clock anchors
-@njit(nogil=True, cache=True)
+@_compiled
 def _count(words):
     n_hit = 0
     n_ctrl = 0
@@ -184,7 +193,7 @@ def _count(words):
     return n_hit, n_ctrl
 
 
-@njit(nogil=True, cache=True)
+@_compiled
 def _controls(words, n_ctrl):
     """Every control word: (half, header, 48-bit payload, hits of that half before it)."""
     out = np.empty((n_ctrl, 4), dtype=np.int64)
@@ -289,7 +298,7 @@ def _anchors(ctrl):
 
 
 # ----------------------------------------------------------------- decode kernel
-@njit(nogil=True, cache=True)
+@_compiled
 def _decode(words, a_cnt, a_tk, a_n, skip_head, gray, uft, drop, tot_lo, tot_hi,
             drop_bad_uft, drop_sat_tot, col_offset, det_cols, stats, out_idx, out_t):
     n = 0
@@ -380,7 +389,7 @@ def _decode(words, a_cnt, a_tk, a_n, skip_head, gray, uft, drop, tot_lo, tot_hi,
 
 
 # ----------------------------------------------------------------- binning kernels
-@njit(nogil=True, cache=True)
+@_compiled
 def _keys(t_sub, index, t0, bin_sub, npix, frames_per_bucket, nb, keys, hist):
     """key = frame * npix + pixel for a slice of hits, and how many fall in each bucket."""
     for i in range(t_sub.size):
@@ -394,7 +403,7 @@ def _keys(t_sub, index, t0, bin_sub, npix, frames_per_bucket, nb, keys, hist):
             hist[f // frames_per_bucket] += 1
 
 
-@njit(nogil=True, cache=True)
+@_compiled
 def _scatter(keys, npix, frames_per_bucket, nb, pos, out):
     """Move a slice of keys to its buckets; `pos` is this slice's write position in each."""
     for i in range(keys.size):
@@ -407,7 +416,7 @@ def _scatter(keys, npix, frames_per_bucket, nb, pos, out):
         pos[b] += 1
 
 
-@njit(nogil=True, cache=True)
+@_compiled
 def _run_lengths(keys, npix, out_idx, out_frame, out_count):
     """Collapse a sorted key array (frame * npix + pixel) into (pixel, frame, count)."""
     n = 0
@@ -425,6 +434,219 @@ def _run_lengths(keys, npix, out_idx, out_frame, out_count):
         n += 1
         i = j
     return n
+
+
+# ----------------------------------------------------------- the kernels in numpy
+# One for each compiled loop above, with the same arguments and the same result.  They
+# work on this many words or hits at a time, so that the temporaries stay in the cache.
+_CHUNK = 1 << 15
+
+
+def _chunks(size):
+    return (slice(lo, min(lo + _CHUNK, size)) for lo in range(0, size, _CHUNK))
+
+
+def _header(words):
+    return ((words >> np.uint64(55)) & np.uint64(0xFF)).astype(np.uint8)
+
+
+def _unframe_udp_np(raw, out):
+    n = raw.size // UDP_FRAME
+    frames = raw[:n * UDP_FRAME].reshape(n, UDP_FRAME)
+    used = ((frames[:, 0].astype(np.int64) << 8) | frames[:, 1]) // 8
+    used[(used <= 0) | (used > UDP_WORDS)] = UDP_WORDS
+    step = max(1, _CHUNK // UDP_WORDS)
+    k = 0
+    for i in range(0, n, step):
+        words = np.ascontiguousarray(frames[i:i + step, UDP_HDR:]).view("<u8")
+        words = words.reshape(-1, UDP_WORDS // 2, 2)[:, :, ::-1].reshape(-1, UDP_WORDS)
+        words = words[np.arange(UDP_WORDS) < used[i:i + step, None]]
+        out[k:k + words.size] = words
+        k += words.size
+    return k
+
+
+def _count_np(words):
+    n_hit = 0
+    n_ctrl = 0
+    for sl in _chunks(words.size):
+        ctrl = int(np.count_nonzero(_header(words[sl]) > 0xDF))
+        n_ctrl += ctrl
+        n_hit += int(np.count_nonzero(words[sl])) - ctrl
+    return n_hit, n_ctrl
+
+
+def _controls_np(words, n_ctrl):
+    out = np.empty((n_ctrl, 4), dtype=np.int64)
+    c = np.zeros(2, dtype=np.int64)
+    k = 0
+    for sl in _chunks(words.size):
+        w = words[sl]
+        hdr = _header(w)
+        half = (w >> np.uint64(63)).astype(np.intp)
+        hit = (w != 0) & (hdr <= 0xDF)
+        seen = np.stack([np.cumsum(hit & (half == h)) for h in range(2)]) + c[:, None]
+        at = np.flatnonzero(hdr > 0xDF)
+        rows = out[k:k + at.size]
+        rows[:, 0] = half[at]
+        rows[:, 1] = hdr[at]
+        rows[:, 2] = w[at] & np.uint64(0xFFFFFFFFFFFF)
+        rows[:, 3] = seen[half[at], at]
+        c = seen[:, -1]
+        k += at.size
+    return out
+
+
+def _stream_time_np(k0, k1, cnt, tk):
+    """The stream time at the hits k0 to k1 - 1 of a half with the anchors (cnt, tk), and
+    how many of these hits are in a gap."""
+    now = np.empty(k1 - k0, dtype=np.int64)
+    start = min(max(int(cnt[0]), k0), k1)
+    # written before the first heartbeat, so less than a period older than it
+    now[:start - k0] = tk[0] - ROLL // 4
+    in_gap = 0
+    if start < k1:
+        first, last = np.searchsorted(cnt, (start, k1 - 1), side="right") - 1
+        # the hits edges[i] to edges[i + 1] - 1 follow the anchor first + i
+        edges = np.concatenate(([start], cnt[first + 1:last + 1], [k1]))
+        t = tk[first:last + 2]
+        gap = np.diff(t)
+        mid = t[:last + 1 - first] + ROLL // 4  # right for the last anchor of all
+        mid[:gap.size] = t[:-1] + gap // 2
+        now[start - k0:] = np.repeat(mid, np.diff(edges))
+        for i in np.flatnonzero(gap > MIDPOINT_MAX_GAP):
+            j = first + i
+            k = np.arange(edges[i], edges[i + 1])
+            now[k - k0] = tk[j] + (gap[i] * (2 * (k - cnt[j]) + 1)) // (
+                2 * (cnt[j + 1] - cnt[j]))
+            in_gap += k.size
+    return now, in_gap
+
+
+def _tally(stats, which, half, mask):
+    """Count the hits in `mask` in the counter `which` of their half."""
+    stats[:, which] += np.bincount(half[mask], minlength=2)
+
+
+def _decode_np(words, a_cnt, a_tk, a_n, skip_head, gray, uft, drop, tot_lo, tot_hi,
+               drop_bad_uft, drop_sat_tot, col_offset, det_cols, stats, out_idx, out_t):
+    n = 0
+    c = [0, 0]  # hits seen so far, per half
+    for sl in _chunks(words.size):
+        w = words[sl]
+        w = w[(w != 0) & (_header(w) <= 0xDF)].view(np.int64)
+        half = (w < 0).astype(np.intp)  # bit 63
+        now = np.zeros(w.size, dtype=np.int64)
+        keep = np.ones(w.size, dtype=np.bool_)
+        for h in range(2):
+            at = np.flatnonzero(half == h)
+            k0, k1 = c[h], c[h] + at.size
+            c[h] = k1
+            stats[h, S_HIT] += at.size
+            if at.size == 0:
+                continue
+            cnt = a_cnt[h, :a_n[h]]
+            if cnt.size == 0:
+                stats[h, S_UNTIMED] += at.size
+                keep[at] = False
+                continue
+            now[at], in_gap = _stream_time_np(k0, k1, cnt, a_tk[h, :a_n[h]])
+            stats[h, S_IN_GAP] += in_gap
+            if skip_head[h] and k0 < cnt[0]:
+                head = at[:cnt[0] - k0]
+                stats[h, S_BEFORE_START] += head.size
+                keep[head] = False
+
+        toa = gray[(w >> 30) & 0xFFFF]
+        t = toa + (((now - ROLL // 2 - toa + ROLL - 1) >> 16) << 16)
+        tot_raw = (w >> 1) & 0x7FF
+        cut = keep & (tot_raw == TOT_SATURATED)
+        _tally(stats, S_SAT_TOT, half, cut)
+        if drop_sat_tot:
+            keep &= ~cut
+        us = uft[(w >> 26) & 0x0F]
+        ue = uft[(w >> 22) & 0x0F]
+        frise = (w >> 17) & 0x1F
+        bad = (us < 0) | (ue < 0)
+        cut = keep & bad
+        _tally(stats, S_BAD_UFT, half, cut)
+        if drop_bad_uft:
+            keep &= ~cut
+        else:
+            us[bad] = 0
+            ue[bad] = 0
+        if tot_hi > 0:
+            tot = (tot_raw << 4) + frise - ((w >> 12) & 0x1F)  # units of 1.5625 ns
+            cut = keep & ((tot < tot_lo) | (tot > tot_hi))
+            _tally(stats, S_TOT_CUT, half, cut)
+            keep &= ~cut
+        spg = (w >> 51) & 0x0F
+        pix = (w >> 46) & 0x07
+        a = (spg << 4) | (((w >> 49) & 0x03) << 2) | (pix & 3)
+        x = 2 * ((w >> 55) & 0xFF) + (pix >> 2)
+        x = np.where(half, 447 - x, x)
+        y = np.where(half, a, 511 - a)
+        cut = keep & drop[y * COLS + x]
+        _tally(stats, S_PIX_CUT, half, cut)
+        keep &= ~cut
+        _tally(stats, S_KEPT, half, keep)
+        end = n + int(np.count_nonzero(keep))
+        out_idx[n:end] = (y * det_cols + x + col_offset)[keep]
+        out_t[n:end] = ((t << 7) - (frise << 3) + us - ue + ((spg - 15) << 2))[keep]
+        n = end
+    return n
+
+
+def _keys_np(t_sub, index, t0, bin_sub, npix, frames_per_bucket, nb, keys, hist):
+    for sl in _chunks(t_sub.size):
+        d = t_sub[sl] - t0
+        f = (d / bin_sub).astype(np.int64)
+        k = f.astype(np.uint64) * npix + index[sl]
+        bucket = f // frames_per_bucket
+        early = d < 0
+        k[early] = np.uint64(0xFFFFFFFFFFFFFFFF)
+        bucket[early] = nb
+        keys[sl] = k
+        hist += np.bincount(bucket, minlength=nb + 1)
+
+
+def _scatter_np(keys, npix, frames_per_bucket, nb, pos, out):
+    for sl in _chunks(keys.size):
+        k = keys[sl]
+        bucket = ((k // npix) // np.uint64(frames_per_bucket)).astype(np.int64)
+        bucket[k == np.uint64(0xFFFFFFFFFFFFFFFF)] = nb
+        sizes = np.bincount(bucket, minlength=nb + 1)
+        there = np.flatnonzero(sizes)
+        if there.size > 1:
+            k = k[np.argsort(bucket.astype(np.uint16), kind="stable")]  # a radix sort
+        lo = 0
+        for b in there:
+            hi = lo + sizes[b]
+            out[pos[b]:pos[b] + sizes[b]] = k[lo:hi]
+            pos[b] += sizes[b]
+            lo = hi
+
+
+def _run_lengths_np(keys, npix, out_idx, out_frame, out_count):
+    if keys.size == 0:
+        return 0
+    first = np.concatenate(([0], np.flatnonzero(keys[1:] != keys[:-1]) + 1))
+    n = first.size
+    k = keys[first]
+    f = k // npix
+    out_idx[:n] = k - f * npix
+    out_frame[:n] = f
+    out_count[:n] = np.diff(first, append=keys.size)
+    return n
+
+
+KERNELS_LOOPS = SimpleNamespace(
+    unframe_udp=_unframe_udp, count=_count, controls=_controls, decode=_decode,
+    keys=_keys, scatter=_scatter, run_lengths=_run_lengths)
+KERNELS_NUMPY = SimpleNamespace(
+    unframe_udp=_unframe_udp_np, count=_count_np, controls=_controls_np, decode=_decode_np,
+    keys=_keys_np, scatter=_scatter_np, run_lengths=_run_lengths_np)
+kernels = KERNELS_NUMPY if njit is None else KERNELS_LOOPS
 
 
 # ----------------------------------------------------------------- acquisitions
@@ -490,8 +712,8 @@ def decode_file(path, container=None, *, drop=None, tot_range_ns=None, drop_bad_
     t0 = time.perf_counter()
     words = read_words(path, container)
     t1 = time.perf_counter()
-    n_hit, n_ctrl = _count(words)
-    ctrl = _controls(words, n_ctrl)
+    n_hit, n_ctrl = kernels.count(words)
+    ctrl = kernels.controls(words, n_ctrl)
     a_cnt, a_tk, a_n, has_t0, info = _anchors(ctrl)
     skip_head = has_t0 | (not recover_head)
     if drop is None:
@@ -504,8 +726,8 @@ def decode_file(path, container=None, *, drop=None, tot_range_ns=None, drop_bad_
     st = np.zeros((2, S_NCOL), dtype=np.int64)
     idx = np.empty(n_hit, dtype=np.uint32)
     tt = np.empty(n_hit, dtype=np.int64)
-    n = _decode(words, a_cnt, a_tk, a_n, skip_head, GRAY, UFT, drop, tot_lo, tot_hi,
-                drop_bad_uft, drop_saturated_tot, col_offset, det_cols, st, idx, tt)
+    n = kernels.decode(words, a_cnt, a_tk, a_n, skip_head, GRAY, UFT, drop, tot_lo, tot_hi,
+                       drop_bad_uft, drop_saturated_tot, col_offset, det_cols, st, idx, tt)
     t2 = time.perf_counter()
     stats = {}
     for h in range(2):
@@ -565,8 +787,8 @@ class Tpx4Events:
 
         def make_keys(i):
             sl = slice(edges[i], edges[i + 1])
-            _keys(self.t_sub[sl], self.index[sl], t0, bin_sub, npix, frames_per_bucket,
-                  nb, tmp[sl], hist[i])
+            kernels.keys(self.t_sub[sl], self.index[sl], t0, bin_sub, npix,
+                         frames_per_bucket, nb, tmp[sl], hist[i])
 
         with ThreadPoolExecutor(max_workers=nt) as pool:
             list(pool.map(make_keys, range(nt)))
@@ -577,8 +799,8 @@ class Tpx4Events:
             keys = np.empty(n, dtype=np.uint64)
 
             def scatter(i):
-                _scatter(tmp[edges[i]:edges[i + 1]], npix, frames_per_bucket, nb,
-                         pos[i].copy(), keys)
+                kernels.scatter(tmp[edges[i]:edges[i + 1]], npix, frames_per_bucket, nb,
+                                pos[i].copy(), keys)
 
             list(pool.map(scatter, range(nt)))
             tmp = None  # free it before the output arrays are made
@@ -589,7 +811,8 @@ class Tpx4Events:
             def collapse(b):
                 lo, hi = start[b], start[b + 1]
                 keys[lo:hi].sort()
-                return _run_lengths(keys[lo:hi], npix, idx[lo:hi], frm[lo:hi], cnt[lo:hi])
+                return kernels.run_lengths(keys[lo:hi], npix, idx[lo:hi], frm[lo:hi],
+                                           cnt[lo:hi])
 
             used = list(pool.map(collapse, range(nb)))
         dst = 0
