@@ -103,8 +103,12 @@ class TimepixAnalysisDataset(XpcsDataset):
             raise exc.DatasetError(
                 f"{self.fname}: the hits span less than two frames of {bin_time_s} s"
             )
-        # the last frame is dropped: it is cut short by the end of the exposure
-        self.update_batch_info(int(frame[-1]))
+        # the last frame is dropped: it is cut short by the end of the exposure.
+        # Its hits leave the table, so the event correlator does not have it either.
+        last = int(frame[-1])
+        self.update_batch_info(last)
+        kept = int(np.searchsorted(frame, last))
+        index, frame, count = index[:kept], frame[:kept], count[:kept]
 
         max_count = int(count.max())
         if max_count <= 255:
@@ -179,7 +183,8 @@ class TimepixAnalysisDataset(XpcsDataset):
     def get_events(self):
         """Return (pixel, time_bin, count, bin_width_ns) for the event correlator:
         int64 numpy arrays over the full (uncropped) pixel space of the assembled
-        detector, sorted by time_bin.
+        detector, sorted by time_bin.  The time bins are the frames of the dense
+        batches: the last, partial one is left out.
 
         The chips of a three-chip detector share one clock (every chip counter is
         restarted by the same T0Sync), so the time bins of all chips are on one axis.

@@ -58,10 +58,10 @@ class TestTimepix4Solve(unittest.TestCase):
     def tearDownClass(cls):
         cls._tmp.cleanup()
 
-    def solve(self, analysis_type, name):
+    def solve(self, analysis_type, name, **kwargs):
         out = self.dir / name
         solve_correlation(analysis_type, qmap=self.qmap, raw=[self.raw], output=str(out),
-                          meta_fname=self.meta, gpu_id=-1, bin_time_s=BIN_S)
+                          meta_fname=self.meta, gpu_id=-1, bin_time_s=BIN_S, **kwargs)
         (fname,) = out.glob("*_results.hdf")
         return fname
 
@@ -82,6 +82,15 @@ class TestTimepix4Solve(unittest.TestCase):
                 results.append([f[key][()] for key in C2_KEYS])
         for key, alone, both in zip(C2_KEYS, *results):
             np.testing.assert_array_equal(alone, both, err_msg=key)
+
+    def test_event_correlator_has_the_frames_of_multitau(self):
+        images = []
+        for name, kwargs in (("frames", {}), ("events", {"signal_spill": "h"})):
+            with h5py.File(self.solve("Multitau", name, **kwargs), "r") as f:
+                image = f["xpcs/temporal_mean/scattering_2d"][()].reshape(tpx4.ROWS, -1)
+            images.append(image[300:308, 100:108])
+        np.testing.assert_allclose(images[0].sum(), self.counts.mean(), rtol=1e-5)
+        np.testing.assert_allclose(images[1], images[0], rtol=1e-5)
 
     def test_segments_are_refused_before_any_file_is_read(self):
         tpx = self.dir / "B002_r00001.tpx.001"

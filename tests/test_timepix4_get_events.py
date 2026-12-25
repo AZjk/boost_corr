@@ -88,10 +88,19 @@ class TestTempus(HandlerCase):
             self.assertEqual(arr.dtype, np.int64)
         self.assertTrue(np.all(np.diff(time_bin) >= 0))
         ref_pixel, ref_frame = reference_frames(self.hits, 448)
-        key, ref_count = np.unique(ref_frame * 512 * 448 + ref_pixel, return_counts=True)
+        kept = ref_frame < ref_frame.max()  # the last frame is left out here as well
+        self.assertLess(kept.sum(), len(self.hits))
+        key, ref_count = np.unique((ref_frame * 512 * 448 + ref_pixel)[kept],
+                                   return_counts=True)
         np.testing.assert_array_equal(time_bin * 512 * 448 + pixel, key)
         np.testing.assert_array_equal(count, ref_count)
-        self.assertEqual(count.sum(), len(self.hits))
+
+    def test_events_and_batches_have_the_same_hits(self):
+        ds = self.make()
+        pixel, time_bin, count, _ = ds.get_events()
+        table = np.zeros((ds.frame_num_raw, ds.pixel_num), dtype=np.int64)
+        table[time_bin, pixel] = count
+        np.testing.assert_array_equal(table, self.all_batches(ds))
 
     def test_frame_range_stride_and_average(self):
         ds = self.make(begin_frame=7, end_frame=407, stride_frame=2, avg_frame=5)
@@ -117,8 +126,9 @@ class TestTempus(HandlerCase):
         np.testing.assert_array_equal(
             self.all_batches(ds), dense_reference(pixel, frame, ds.frame_num, 512 * 1024))
         ev_pixel, ev_frame, _, _ = ds.get_events()
+        kept = frame < ds.frame_num_raw
         self.assertEqual(set(zip(ev_pixel.tolist(), ev_frame.tolist())),
-                         set(zip(pixel.tolist(), frame.tolist())))
+                         set(zip(pixel[kept].tolist(), frame[kept].tolist())))
 
     def test_match_det_size_leaves_other_shapes_alone(self):
         ds = self.make(n=300, span=20_000)
@@ -156,9 +166,10 @@ class TestThreeChips(HandlerCase):
         np.testing.assert_array_equal(
             dense, dense_reference(pixel, frame, ds.frame_num, 512 * 1352))
         ev_pixel, ev_frame, ev_count, _ = ds.get_events()
-        self.assertEqual(ev_count.sum(), len(hits))
+        kept = frame < ds.frame_num_raw
+        self.assertEqual(ev_count.sum(), kept.sum())
         self.assertEqual(set(zip(ev_pixel.tolist(), ev_frame.tolist())),
-                         set(zip(pixel.tolist(), frame.tolist())))
+                         set(zip(pixel[kept].tolist(), frame[kept].tolist())))
         # nothing lands in the two 4-column gaps between the chips
         cols = ev_pixel % 1352
         self.assertFalse(np.any(((cols >= 448) & (cols < 452)) | ((cols >= 900) & (cols < 904))))
