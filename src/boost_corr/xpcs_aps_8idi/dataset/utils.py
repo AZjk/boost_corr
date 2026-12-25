@@ -59,6 +59,14 @@ def is_tempus_raw(raw_fname) -> bool:
     )
 
 
+def is_timepix4_raw(raw_fname) -> bool:
+    """True for a raw file of a Timepix4 detector, tempus or aeon750k."""
+    raw_fname = str(raw_fname)
+    if raw_fname.endswith((".tpx", ".tpx.000", ".tpx.001", ".tpx.002")):
+        return True
+    return raw_fname.endswith(".bin") and is_tempus_raw(raw_fname)
+
+
 def create_dataset(raw_fname, **kwargs):
     if not os.path.isfile(raw_fname):
         raise FileNotFoundError(f"The raw_file '{raw_fname}' does not exist.")
@@ -67,7 +75,7 @@ def create_dataset(raw_fname, **kwargs):
     # use_loader is set for HDF files, it can use multiple processes to read
     # large HDF file;
     use_loader = False
-    if ext == ".bin" and is_tempus_raw(raw_fname):
+    if is_timepix4_raw(raw_fname):
         from .timepix4_handler import TimepixAnalysisDataset
 
         dataset_method = TimepixAnalysisDataset
@@ -103,12 +111,6 @@ def create_dataset(raw_fname, **kwargs):
             dataset_method = ImmDataset
             use_loader = False
             batch_size = 8
-    elif raw_fname.endswith((".tpx", ".tpx.000", ".tpx.001", ".tpx.002")):
-        from .timepix4_handler import TimepixAnalysisDataset
-
-        dataset_method = TimepixAnalysisDataset
-        use_loader = False
-        batch_size = 1024
     else:
         raise TypeError(f"File type [{ext}] is not supported")
 

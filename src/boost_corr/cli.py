@@ -313,7 +313,7 @@ parser.add_argument(
     "--num-segments",
     type=int,
     default=default_config["num_segments"],
-    help="Number of segments to divide the data into for independent processing. [default: %(default)s]",
+    help="Number of segments to divide the data into for independent processing; must be 1 for Timepix4 data. [default: %(default)s]",
 )
 
 parser.add_argument(

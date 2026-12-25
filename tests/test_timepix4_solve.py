@@ -5,12 +5,14 @@ result file has it as its frame time."""
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import h5py
 import numpy as np
 
-from boost_corr.xpcs_aps_8idi.correlation import solve_correlation
+from boost_corr.xpcs_aps_8idi.correlation import common, solve_correlation
 from boost_corr.xpcs_aps_8idi.dataset import timepix4_reader as tpx4
+from boost_corr.xpcs_aps_8idi.exceptions import ConfigurationError
 
 try:
     from . import timepix4_synth as synth
@@ -80,6 +82,22 @@ class TestTimepix4Solve(unittest.TestCase):
                 results.append([f[key][()] for key in C2_KEYS])
         for key, alone, both in zip(C2_KEYS, *results):
             np.testing.assert_array_equal(alone, both, err_msg=key)
+
+    def test_segments_are_refused_before_any_file_is_read(self):
+        tpx = self.dir / "B002_r00001.tpx.001"
+        tpx.touch()
+        for raw in ([self.raw], [str(tpx)], [str(self.dir / "scan.h5"), self.raw]):
+            for num_segments in (0, 2, 5):
+                for analysis_type in ("Multitau", "Twotime", "Both"):
+                    with self.subTest(raw=raw, num_segments=num_segments, type=analysis_type):
+                        with patch.object(common, "create_dataset") as create_dataset:
+                            with self.assertRaisesRegex(ConfigurationError, "num.segments"):
+                                solve_correlation(
+                                    analysis_type, qmap=self.qmap, raw=raw, gpu_id=-1,
+                                    output=str(self.dir / "segments"), meta_fname=self.meta,
+                                    bin_time_s=BIN_S, num_segments=num_segments)
+                        create_dataset.assert_not_called()
+        self.assertFalse((self.dir / "segments").exists())
 
 
 if __name__ == "__main__":

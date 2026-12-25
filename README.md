@@ -413,7 +413,9 @@ boost_corr -i 0 -r /data/sample_r00001.tpx.000 -q /data/qmap.hdf \
 
 `--bin-time-s` is the width of a frame (default 1 µs). The frames start at the first
 hit of the acquisition, with one time axis for all chips; the last, partial frame is
-left out.
+left out. The number of frames follows from the first and the last hit, so it does not
+divide into equal segments, and `--num-segments` other than 1 is an error; use
+`--begin-frame` and `--end-frame` for a part of a run.
 
 ### Filters
 

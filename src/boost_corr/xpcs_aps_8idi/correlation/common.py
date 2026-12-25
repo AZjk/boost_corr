@@ -18,6 +18,7 @@ from ...correlator.multitau import MultitauCorrelator
 from ...correlator.twotime import TwotimeCorrelator
 from ...devices import get_device
 from ..dataset import create_dataset
+from ..dataset.utils import is_timepix4_raw
 from ..xpcs_qpartitionmap import XpcsQPartitionMap
 from ..xpcs_result import XpcsResult, check_metadata
 
@@ -339,7 +340,20 @@ def build_segment_jobs(raw_file, num_segments, begin_frame, suffix, common_dset_
 
 
 def build_jobs(raw, num_segments, begin_frame, suffix, common_dset_kwargs, label=""):
-    """Build the full job list. Splits each raw file into segments if num_segments > 1."""
+    """Build the full job list. Splits each raw file into segments if num_segments > 1.
+
+    Raises ConfigurationError for segments of Timepix4 data: the number of frames
+    follows from the first and the last hit, so it does not divide into equal segments.
+    """
+    if num_segments != 1:
+        timepix4 = [f for f in raw if is_timepix4_raw(f)]
+        if timepix4:
+            raise exc.ConfigurationError(
+                f"--num-segments must be 1 for Timepix4 data, got {num_segments} "
+                f"for {timepix4[0]}"
+                + (f" and {len(timepix4) - 1} more" if len(timepix4) > 1 else "")
+                + ". Use --begin-frame and --end-frame for a part of a run."
+            )
     if num_segments > 1:
         logger.info(
             f"{label}multi-segment process, num_segments: {num_segments}, num_rawfiles: {len(raw)}"
