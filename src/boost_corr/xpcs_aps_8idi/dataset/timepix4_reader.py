@@ -30,7 +30,9 @@ time that matches its 16 bits and is closest to the "stream time" at its positio
     the usual 32769 that places any hit from 16384 ticks before the earlier heartbeat
     to 16384 ticks after the later one correctly;
   * between two heartbeats further apart (heartbeats lost): linear interpolation in
-    hit count between the two.
+    hit count between the two;
+  * a T0Sync is a heartbeat at time 0.  Where only one half of a chip has it, that of the
+    other got lost, and its hits are timed from 0 as well.
 
 Every hit is placed on its own, so one corrupt timestamp cannot disturb its neighbours.
 
@@ -245,6 +247,7 @@ def _longest_increasing(values):
 def _anchors(ctrl):
     """Per half: the clock anchors (hit count, ticks) that time the hits, plus bookkeeping."""
     per_half, info = [], []
+    restarted = (ctrl[:, 1] == HDR_T0SYNC).any()
     for h in range(2):
         c = ctrl[ctrl[:, 0] == h]
         d = {"heartbeats": 0}
@@ -272,6 +275,13 @@ def _anchors(ctrl):
         keep = _longest_increasing(hb[:, 2].tolist())
         if keep.size < hb.shape[0]:
             d["heartbeats_rejected"] = int(hb.shape[0] - keep.size)
+        if restarted and not has_t0 and keep.size:
+            # The other half has a T0Sync, so that of this half got lost; the restart was
+            # for both.  It came after the last heartbeat with the old clock.
+            d["t0sync_missing"] = 1
+            has_t0 = True
+            cnt.append(int(hb[keep[0] - 1, 3]) if keep[0] > 0 else 0)
+            tk.append(0)
         cnt += hb[keep, 3].tolist()
         tk += hb[keep, 2].tolist()
         steps = np.diff(np.array(tk[1:] if has_t0 else tk, dtype=np.int64))

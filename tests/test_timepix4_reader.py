@@ -147,6 +147,32 @@ class TestTimeReconstruction(TempDirCase):
         self.assertEqual(events_as_set(events), expected_set(hits))
         self.assertEqual(events.totals()["before_clock_start"], 1)
 
+    def test_lost_t0sync_and_first_heartbeats(self):
+        """Half 1 lost its T0Sync and its heartbeats of the first 40 rollovers (R0292 and
+        Ic0378 have such a half): the restart that half 0 records is that of both."""
+        ticks = np.arange(300, 50 * 65536, 997)
+        hits = [{"x": int(k % 448), "y": 100 if k % 2 else 400, "tick": int(t)}
+                for k, t in enumerate(ticks)]
+        first = 40 * 65536
+        late = {synth.control_word(1, synth.HEARTBEAT, t)
+                for t, _ in synth.regular_heartbeats(0, first) if 0 < t < first}
+        lost = late | {synth.control_word(1, synth.T0SYNC, 0)}
+        words = [w for w in synth.aeon_words(hits, stale_after_reset=2).tolist() if w not in lost]
+        events = self.read_aeon_single(np.array(words, dtype=np.uint64))
+        self.assertEqual(events_as_set(events), expected_set(hits))
+        self.assertEqual(events.stats["files"]["run.tpx"]["half1"]["t0sync_missing"], 1)
+
+    def test_half_without_any_clock_word(self):
+        """Its hits cannot be timed, whatever the other half has."""
+        hits = synth.random_hits(self.rng, 2000, 300, 20 * 65536)
+        words = synth.aeon_words(hits)
+        header = (words >> np.uint64(55)) & np.uint64(0xFF)
+        lost = (header >= 0xE0) & (words >> np.uint64(63) == 1)
+        events = self.read_aeon_single(words[~lost])
+        timed = [h for h in hits if synth.half_of(h["y"]) == 0]
+        self.assertEqual(events_as_set(events), expected_set(timed))
+        self.assertEqual(events.totals()["no_heartbeat"], len(hits) - len(timed))
+
 
 class TestContainers(TempDirCase):
     def test_tempus_capture(self):
