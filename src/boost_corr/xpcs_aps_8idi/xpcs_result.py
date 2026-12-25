@@ -88,6 +88,10 @@ def create_unique_file(
     # further strip .tpx or .hdf or .bin if present in rigaku/timepix datasets
     if name.endswith(".tpx") or name.endswith(".hdf") or name.endswith(".bin"):
         name = name[:-4]
+    # a raw tempus acquisition is <name>_TOP.bin + <name>_BOT.bin; the result is
+    # of both, whichever of the two was given
+    if base_fname.endswith(("_TOP.bin", "_BOT.bin")):
+        name = name[:-4]
     name = name.rstrip("_metadata")
 
     if prefix:

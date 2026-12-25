@@ -44,6 +44,21 @@ def resolve_bin_width_ns(raw_fname: str, bin_time_s: float) -> float:
     return fallback_ns
 
 
+def is_tempus_raw(raw_fname) -> bool:
+    """True for a raw capture of the tempus (single-chip Timepix4) detector.
+
+    Those files end in .bin like the Rigaku ones, but are made of 5014-byte frames
+    that carry a magic number in their header; a Rigaku .bin has no header at all.
+    """
+    with open(raw_fname, "rb") as f:
+        head = f.read(54)
+    return (
+        len(head) == 54
+        and head[49:53] == bytes.fromhex("12345678")
+        and os.path.getsize(raw_fname) % 5014 == 0
+    )
+
+
 def create_dataset(raw_fname, **kwargs):
     if not os.path.isfile(raw_fname):
         raise FileNotFoundError(f"The raw_file '{raw_fname}' does not exist.")
@@ -52,7 +67,13 @@ def create_dataset(raw_fname, **kwargs):
     # use_loader is set for HDF files, it can use multiple processes to read
     # large HDF file;
     use_loader = False
-    if ext == ".bin":
+    if ext == ".bin" and is_tempus_raw(raw_fname):
+        from .timepix4_handler import TimepixAnalysisDataset
+
+        dataset_method = TimepixAnalysisDataset
+        use_loader = False
+        batch_size = 1024
+    elif ext == ".bin":
         dataset_method = RigakuDataset
         use_loader = False
         batch_size = 1024

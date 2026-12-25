@@ -384,39 +384,58 @@ solve_correlation(
 
 ## Timepix4 Detector Support
 
-boost-corr provides native support for Timepix4 detectors with advanced features:
+boost-corr reads the raw files of both Timepix4 detectors used at 8-ID-I directly
+(`boost_corr.xpcs_aps_8idi.dataset.timepix4_reader`). It needs numba:
+`pip install "boost-corr[timepix]"`.
 
-### Basic Timepix4 Usage
+| Detector | Chips | Raw files of one acquisition | Detector size |
+|----------|-------|------------------------------|---------------|
+| tempus   | 1     | `<name>_TOP.bin` + `<name>_BOT.bin` | 512 x 448, or 512 x 1024 when the qmap is that size (chip on the left) |
+| aeon750k | 3     | `<name>.tpx.000`, `.001`, `.002` | 512 x 1352 (3 x 448 columns, 4-column gaps) |
 
-```bash
-boost_corr -t Multitau -i 0 \
-  -r /data/sample_001.tpx \
-  -q /data/qmap.h5 \
-  -o /output \
-  -v
-```
-
-### Multi-chip Timepix4 Configuration
-
-For multi-chip setups (e.g., `.tpx.000`, `.tpx.001`, `.tpx.002`), provide a run configuration file:
+Give any one file of the acquisition; the other files are found next to it, and the
+`<name>_metadata.hdf` in the same folder is used as before. A `.bin` file is taken as
+tempus raw data when it is a capture of the detector's network frames, otherwise as a
+Rigaku file.
 
 ```bash
-boost_corr -t Multitau -i 0 \
-  -r /data/sample_001.tpx.000 \
-  -q /data/qmap.h5 \
-  -o /output \
-  --run-config-path /data/run_config.json \
-  -v
+# three chips
+boost_corr -t Multitau -i 0 -r /data/sample_r00001.tpx.000 -q /data/qmap.hdf \
+  --bin-time-s 1e-6 -o /output -v
+
+# one chip, raw files
+boost_corr -t Multitau -i 0 -r /data/sample_r00001_TOP.bin -q /data/qmap.hdf \
+  --bin-time-s 1e-6 -o /output -v
+
+# event correlator (ACF + neighbour CCF) instead of multitau
+boost_corr -i 0 -r /data/sample_r00001.tpx.000 -q /data/qmap.hdf \
+  --bin-time-s 1e-6 --signal-spill h -o /output -v
 ```
 
-The run configuration file specifies chip layout and time binning parameters. See the [timepix_dataset](https://github.com/AZjk/timepix_dataset) package for configuration details.
+`--bin-time-s` is the width of a frame (default 1 µs). The frames start at the first
+hit of the acquisition, with one time axis for all chips; the last, partial frame is
+left out.
 
-### Key Features
+### Reader options
 
-- **Sparse Data Handling**: Efficient processing of photon-counting sparse data
-- **Time Binning**: Configurable time binning (default: 1 μs)
-- **Memory Optimization**: Automatic GPU/CPU memory management based on data size
-- **bfloat16 Precision**: Optimized data type for GPU performance
+Defaults: hits with a saturated time-over-threshold or an invalid fine-time code are
+left out, as are the known bad pixels of each detector; tempus data also gets a
+time-over-threshold cut of 3.125 to 100 ns. To change them, pass a JSON (or YAML) file
+with `--run-config-path`:
+
+```json
+{
+  "tot_range_ns": [3.125, 100],
+  "drop_pixels": [[222, 511], [220, 0]],
+  "drop_saturated_tot": true,
+  "drop_bad_uft": true,
+  "recover_head": true
+}
+```
+
+`tot_range_ns: null` turns the time-over-threshold cut off; `drop_pixels` is a list of
+`[x, y]` on the chip; `recover_head: false` leaves out the tempus hits written before
+the first heartbeat of the capture. Other keys in the file are ignored with a warning.
 
 ## GPU Scheduling
 
@@ -440,8 +459,8 @@ This will automatically select an available GPU with sufficient memory.
 - **HDF5**: Standard XPCS HDF5 format (`.h5`, `.hdf`, `.hdf5`)
 - **IMM**: APS 8-ID-I IMM format (`.imm`)
 - **Rigaku**: Rigaku detector format (`.bin`, `.bin.000`)
-- **Timepix4**: Amsterdam Scientific Instruments Timepix4 detector (`.tpx`, `.tpx.000`, `.tpx.001`, `.tpx.002`)
-  - Supports single and multi-chip configurations
+- **Timepix4**: raw files of the Timepix4 detectors: aeon750k (`.tpx.000`, `.tpx.001`, `.tpx.002`), single-chip `.tpx`, and tempus (`_TOP.bin` + `_BOT.bin`)
+  - One- and three-chip detectors, read by the same code
   - Configurable time binning for photon-counting data
   - Automatic sparse-to-dense conversion with bfloat16 optimization
 

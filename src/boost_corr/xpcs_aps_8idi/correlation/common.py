@@ -211,6 +211,10 @@ def run_jobs(
         try:
             check_metadata(raw_fname, meta_fname)
             dset, use_loader = create_dataset(raw_fname, **dset_kwargs)
+            # a dataset that can be laid out on more than one canvas (a single
+            # Timepix4 chip on a padded 512 x 1024 qmap) takes the one of the qmap
+            if hasattr(dset, "match_det_size"):
+                dset.match_det_size(qpm.det_size)
             if tuple(dset.det_size) != tuple(qpm.det_size):
                 raise exc.QMapError(
                     f"qmap shape {tuple(qpm.det_size)} does not match the "

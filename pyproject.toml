@@ -36,6 +36,10 @@ dependencies = [
     "torchvision",
 ]
 
+[project.optional-dependencies]
+# reading Timepix4 raw files (.tpx, .tpx.00N, tempus _TOP.bin/_BOT.bin)
+timepix = ["numba"]
+
 [project.urls]
 Homepage = "https://github.com/AdvancedPhotonSource/boost_corr"
 Repository = "https://github.com/AdvancedPhotonSource/boost_corr"
