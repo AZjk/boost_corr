@@ -197,7 +197,7 @@ def test01():
 
 
 def test02():
-    fname = "/home/8ididata/2021-3/hallinan202111/W2397_S15-SEO-C-S_Lq1_080C_att06_001/W2397_S15-SEO-C-S_Lq1_080C_att06_001_00001-01000.imm"
+    fname = "/home/8ididata/2021-3/hallinan202111/W2397/W2397.imm"
     read_data(fname)
 
 
