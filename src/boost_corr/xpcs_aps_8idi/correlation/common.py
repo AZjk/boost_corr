@@ -424,17 +424,19 @@ def _build_analysis(
         "debug_extra_keys": ("num_segments",),
     }
 
+    def _save_bin_width(rf, dset):
+        # a frame of Timepix4 data is a time bin; the frame_time of the metadata
+        # has nothing to do with its width
+        if dset.dataset_type == "Timepix4Dataset":
+            rf.correct_t0_for_timepix4(bin_time_s)
+
     if analysis_type == "Multitau":
         analysis["normalize_opts"]["save_G2"] = save_G2
-
-        def _post_save(rf, dset):
-            if dset.dataset_type == "Timepix4Dataset":
-                rf.correct_t0_for_timepix4(bin_time_s)
-
-        analysis["save_post_save"] = _post_save
+        analysis["save_post_save"] = _save_bin_width
         analysis["debug_extra_keys"] = ("normalize_frame", "num_segments")
     elif analysis_type == "Twotime":
         analysis["correlation_post_kwargs"] = {"smooth_method": smooth}
+        analysis["save_post_save"] = _save_bin_width
     elif analysis_type == "Event":
 
         def _post_save(rf, dset):
@@ -596,10 +598,9 @@ def solve_correlation(
         "end_frame": end_frame,
         "stride_frame": stride_frame,
         "signal_spill": signal_spill,
+        "bin_time_s": bin_time_s,
+        "run_config_path": run_config_path,
     }
-    if "Multitau" in types or "Event" in types:
-        common_dset_kwargs["bin_time_s"] = bin_time_s
-        common_dset_kwargs["run_config_path"] = run_config_path
 
     raw_files = load_raw_list(raw)
     jobs = build_jobs(
