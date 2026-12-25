@@ -107,7 +107,7 @@ Using CPU (mounting data to `/app` with SELinux relabeling):
 podman run --rm --shm-size=64gb \
   -v /home/beams/MQICHU/Datasets/xpcs_edge_computing_datasets/eiger4m:/app:z \
   boost_corr \
-  -r /app/D0131_US-Cup2_a0010_f005000_r00001/D0131_US-Cup2_a0010_f005000_r00001.h5 \
+  -r /app/D0131/D0131.h5 \
   -q /app/D0131_qmap_with_blemish.hdf \
   -o /app/cluster_results \
   -v
@@ -120,7 +120,7 @@ Using GPU (mounting data to `/app` with SELinux relabeling):
 podman run --rm --shm-size=64gb --device nvidia.com/gpu=all \
   -v /home/beams/MQICHU/Datasets/xpcs_edge_computing_datasets/eiger4m:/app:z \
   boost_corr \
-  -r /app/D0131_US-Cup2_a0010_f005000_r00001/D0131_US-Cup2_a0010_f005000_r00001.h5 \
+  -r /app/D0131/D0131.h5 \
   -q /app/D0131_qmap_with_blemish.hdf \
   -o /app/cluster_results \
   -v -i 0
